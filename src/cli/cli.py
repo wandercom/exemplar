@@ -1,7 +1,7 @@
 """Script entry point for exemplar CLI, plus emission-compliant Cli class."""
 import sys
 
-from cli import (
+from . import (
     build_parser,
     parse_and_validate_args,
     handle_review,

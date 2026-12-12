@@ -104,6 +104,7 @@ class HunkMetadata(BaseModel):
     old_range: LineRange
     new_range: LineRange
     section_header: str = ""
+    added_line_numbers: List[int] = Field(default_factory=list)
 
 
 class IntakeError(BaseModel):
@@ -344,8 +345,8 @@ def generate_request_id() -> str:
 # ═══════════════════════════════════════════════════════════════════════
 
 _DIFF_GIT_RE = re.compile(r"^diff --git a/(.*?) b/(.*?)$")
-_FILE_OLD_RE = re.compile(r"^--- a/(.+)$")
-_FILE_NEW_RE = re.compile(r"^\+\+\+ b/(.+)$")
+_FILE_OLD_RE = re.compile(r"^--- (.+)$")
+_FILE_NEW_RE = re.compile(r"^\+\+\+ (.+)$")
 _HUNK_HEADER_RE = re.compile(
     r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$"
 )
@@ -377,6 +378,7 @@ async def parse_diff(raw: str) -> Tuple[List[DiffHunk], List[IntakeError]]:
     errors: List[IntakeError] = []
 
     current_file: Optional[str] = None
+    file_headers: dict[str, int] = {}
     saw_any_diff_header = False
 
     i = 0
@@ -395,28 +397,40 @@ async def parse_diff(raw: str) -> Tuple[List[DiffHunk], List[IntakeError]]:
             i += 1
             continue
 
-        # diff --git header
-        m_git = _DIFF_GIT_RE.match(line)
-        if m_git:
+        if line.startswith("diff "):
             saw_any_diff_header = True
-            # The b/ side is the canonical file path
-            current_file = m_git.group(2)
+            match = _DIFF_GIT_RE.match(line)
+            current_file = match.group(2) if match else None
+            if current_file:
+                file_headers[current_file] = i + 1
+            else:
+                errors.append(IntakeError(
+                    line_number=i + 1, phase=IntakePhase.parse,
+                    message="Unsupported diff file header.",
+                ))
             i += 1
             continue
 
-        # --- a/file
+        # Unified headers can also appear without a Git preamble. Use the
+        # old path for deletions and the new path for additions and renames.
         m_old = _FILE_OLD_RE.match(line)
         if m_old:
             saw_any_diff_header = True
-            i += 1
-            continue
-
-        # +++ b/file
-        m_new = _FILE_NEW_RE.match(line)
-        if m_new:
-            saw_any_diff_header = True
+            m_new = _FILE_NEW_RE.match(lines[i + 1]) if i + 1 < len(lines) else None
+            current_file = None
+            if m_new:
+                new = m_new.group(1).split("\t", 1)[0]
+                old = m_old.group(1).split("\t", 1)[0]
+                path = old.removeprefix("a/") if new == "/dev/null" else new.removeprefix("b/")
+                if path and not path.startswith('"') and path.isprintable():
+                    current_file = path
+                    file_headers[path] = i + 1
+                i += 1
             if current_file is None:
-                current_file = m_new.group(1)
+                errors.append(IntakeError(
+                    line_number=i + 1, phase=IntakePhase.parse,
+                    message="Incomplete or unsupported unified file header.",
+                ))
             i += 1
             continue
 
@@ -441,10 +455,20 @@ async def parse_diff(raw: str) -> Tuple[List[DiffHunk], List[IntakeError]]:
             section_header = m_hunk.group(5).strip()
             raw_header = line
 
-            file_path = current_file or "unknown"
+            file_path = current_file
+            if not file_path or (old_count and not old_start) or (new_count and not new_start):
+                errors.append(IntakeError(
+                    line_number=i + 1, phase=IntakePhase.parse,
+                    message="Hunk requires a file path and valid line ranges.",
+                ))
+                i += 1
+                continue
 
             context_before: List[str] = []
             added_lines: List[str] = []
+            added_line_numbers: List[int] = []
+            new_line = new_start
+            old_line = old_start
             removed_lines: List[str] = []
             context_after: List[str] = []
 
@@ -455,19 +479,19 @@ async def parse_diff(raw: str) -> Tuple[List[DiffHunk], List[IntakeError]]:
 
             while i < len(lines):
                 hline = lines[i]
-                # Stop at next diff/hunk header
-                if (hline.startswith("diff --git ")
-                        or hline.startswith("@@")
-                        or _FILE_OLD_RE.match(hline)
-                        or _FILE_NEW_RE.match(hline)):
+                if hline.startswith(("diff ", "@@")) or _BINARY_RE.match(hline):
+                    break
+                if hline == r"\ No newline at end of file":
+                    i += 1
+                    continue
+                if (_FILE_OLD_RE.match(hline) and i + 1 < len(lines)
+                        and _FILE_NEW_RE.match(lines[i + 1])
+                        and (old_line >= old_start + old_count or new_line >= new_start + new_count)):
                     break
                 if hline.startswith("+"):
                     seen_change = True
-                    # Move any accumulated context_after back to ... well,
-                    # they stay as context_after of the previous change.
-                    # For simplicity, treat mid-hunk context as context_after
-                    # when there's a subsequent change.
                     added_lines.append(hline[1:])
+                    added_line_numbers.append(new_line)
                 elif hline.startswith("-"):
                     seen_change = True
                     removed_lines.append(hline[1:])
@@ -478,11 +502,15 @@ async def parse_diff(raw: str) -> Tuple[List[DiffHunk], List[IntakeError]]:
                     else:
                         context_after.append(ctx_line)
                 else:
-                    # Non-standard line inside a hunk; treat as context
-                    if not seen_change:
-                        context_before.append(hline)
-                    else:
-                        context_after.append(hline)
+                    errors.append(IntakeError(
+                        line_number=i + 1, phase=IntakePhase.parse,
+                        message="Unexpected line in unified hunk.",
+                    ))
+                    break
+                if not hline.startswith("+"):
+                    old_line += 1
+                if not hline.startswith("-"):
+                    new_line += 1
                 i += 1
 
             # Check for truncation
@@ -498,6 +526,12 @@ async def parse_diff(raw: str) -> Tuple[List[DiffHunk], List[IntakeError]]:
                     phase=IntakePhase.parse,
                 ))
 
+            elif actual_old_lines > old_count or actual_new_lines > new_count:
+                errors.append(IntakeError(
+                    line_number=None, phase=IntakePhase.parse,
+                    message="Hunk contains more lines than its header declares.",
+                ))
+
             lang = detect_language(file_path)
             hunk_id = generate_hunk_id(file_path, raw_header, added_lines)
 
@@ -505,6 +539,7 @@ async def parse_diff(raw: str) -> Tuple[List[DiffHunk], List[IntakeError]]:
                 old_range=LineRange(start=max(old_start, 1), count=old_count),
                 new_range=LineRange(start=max(new_start, 1), count=new_count),
                 section_header=section_header,
+                added_line_numbers=added_line_numbers,
             )
 
             hunks.append(DiffHunk(
@@ -527,6 +562,13 @@ async def parse_diff(raw: str) -> Tuple[List[DiffHunk], List[IntakeError]]:
 
         # Ordinary line outside any hunk — skip
         i += 1
+
+    for path in file_headers.keys() - {h.file_path for h in hunks}:
+        errors.append(IntakeError(
+            line_number=file_headers[path], phase=IntakePhase.parse,
+            message="File section contains no reviewable text hunks.",
+        ))
+    errors.sort(key=lambda e: e.line_number if e.line_number is not None else len(lines) + 1)
 
     # If we never saw a recognisable diff header, emit an error
     if not saw_any_diff_header and raw.strip():

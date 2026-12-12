@@ -1,5 +1,5 @@
 """Reporter component — Report Formatter & Sealer."""
-from reporter.reporter import (
+from .reporter import (
     # Module constant
     PACT_COMPONENT,
     GITHUB_CHAR_LIMIT,
@@ -24,6 +24,8 @@ from reporter.reporter import (
     Assessment,
     TrustScore,
     ReviewReport,
+    LocalReviewReport,
+    FileCoverage,
     FormattedReport,
     SealVerificationResult,
     # Protocol

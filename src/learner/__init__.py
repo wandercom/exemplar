@@ -1,6 +1,6 @@
 """Apprentice Learning Module — public API re-exports."""
 
-from learner.learner import (
+from .learner import (
     # Enums
     LearnerPhase,
     HumanDecision,

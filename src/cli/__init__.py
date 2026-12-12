@@ -12,33 +12,40 @@ import asyncio
 import json
 import re
 import sys
-import types as _types
+from collections.abc import Mapping
 from enum import IntEnum, Enum
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Optional
 
 from pydantic import BaseModel, ConfigDict, field_validator
 
 
-# ---------------------------------------------------------------------------
-# Dependency module imports — module-level so patch("exemplar.cli.X") works.
-# Tests mock these; production resolves them from the exemplar namespace.
-# ---------------------------------------------------------------------------
-def _import_dep(name: str):
-    try:
-        _ex = __import__("exemplar")
-        return getattr(_ex, name)
-    except (ImportError, AttributeError):
-        return _types.ModuleType(name)
+if __package__ == "cli":  # Legacy standalone component imports from src/.
+    import learner
+else:
+    from .. import learner
+
+from . import pipeline
+from .pipeline import ReviewError, run_local_review
+
+class _ComponentAdapter(SimpleNamespace):
+    """Adapt the review calls while retaining the component's other entry points."""
+
+    def __init__(self, component, **operations):
+        super().__init__(**operations)
+        self._component = component
+
+    def __getattr__(self, name):
+        return getattr(self._component, name)
 
 
-intake = _import_dep("intake")
-circuit = _import_dep("circuit")
-assessor = _import_dep("assessor")
-reporter = _import_dep("reporter")
-chronicle = _import_dep("chronicle")
-config = _import_dep("config")
-learner = _import_dep("learner")
+config = _ComponentAdapter(pipeline.config, load_config=pipeline.load_config)
+chronicle = pipeline.chronicle
+intake = _ComponentAdapter(pipeline.intake, parse_diff=pipeline.parse_diff)
+circuit = _ComponentAdapter(pipeline.circuit, route_stages=pipeline.route_stages)
+assessor = _ComponentAdapter(pipeline.assessor, assess=pipeline.assess)
+reporter = _ComponentAdapter(pipeline.reporter, format_report=pipeline.format_report)
 
 
 # ---------------------------------------------------------------------------
@@ -224,76 +231,42 @@ def map_decision_to_exit_code(decision: str) -> CliExitCode:
 # ---------------------------------------------------------------------------
 async def handle_review(args: CliArgs) -> CliResult:
     """Async handler for the 'review' subcommand. PACT: EXEMPLAR.CLI.handle_review"""
-    stderr_parts: list[str] = []
+    if args.diff_file is None:
+        return CliResult(exit_code=CliExitCode.ERROR, stdout_output="", stderr_output="Missing diff file")
     try:
-        # Load config
-        cfg_path = args.config_path.value if args.config_path else None
-        cfg = config.load_config(cfg_path)
-
+        cfg = config.load_config(args.config_path.value if args.config_path else None)
+        with pipeline.review_options(cfg, args.output_format.value):
+            try:
+                raw = Path(args.diff_file.value).read_text(encoding="utf-8")
+            except (OSError, UnicodeError):
+                await pipeline.emit_review_started(None, chronicle.emit_event)
+                raise
+            report = await pipeline.assess_diff(
+                raw, emit_event=chronicle.emit_event, parse_diff=intake.parse_diff,
+                route_stages=circuit.route_stages, assess=assessor.assess,
+            )
+            output = await reporter.format_report(report)
+        decision = report["decision"] if isinstance(report, Mapping) else getattr(report, "decision", report)
+        if isinstance(decision, Enum):
+            decision = decision.value
+        debug = ""
         if args.debug:
-            stderr_parts.append(f"[debug] Config loaded from: {cfg_path}")
-
-        # Emit review.started (fire-and-forget)
-        try:
-            await chronicle.emit_event({"event_type": "review.started"})
-        except Exception:
-            if args.debug:
-                stderr_parts.append("[debug] Chronicler emission failed (non-fatal)")
-
-        # Read diff file
-        diff_path_str = args.diff_file.value if args.diff_file else None
-        if not diff_path_str:
-            return CliResult(
-                exit_code=CliExitCode.ERROR, stdout_output="",
-                stderr_output="No diff file specified",
-            )
-
-        p = Path(diff_path_str)
-        if not p.exists():
-            return CliResult(
-                exit_code=CliExitCode.ERROR, stdout_output="",
-                stderr_output=f"Diff file not found: {diff_path_str}",
-            )
-
-        try:
-            raw_diff = p.read_text()
-        except (PermissionError, IOError, OSError):
-            return CliResult(
-                exit_code=CliExitCode.ERROR, stdout_output="",
-                stderr_output=f"Failed to read diff file: {diff_path_str}",
-            )
-
-        if len(raw_diff) == 0:
-            return CliResult(
-                exit_code=CliExitCode.ERROR, stdout_output="",
-                stderr_output=f"Diff file is empty: {diff_path_str}",
-            )
-
-        if args.debug:
-            stderr_parts.append(f"[debug] Diff read: {diff_path_str} ({len(raw_diff)} bytes)")
-
-        # Pipeline: intake -> circuit -> assessor -> reporter
-        parsed = await intake.parse_diff(raw_diff)
-        routed = await circuit.route_stages(parsed)
-        assessment = await assessor.assess(routed)
-        decision_str = assessment.decision
-        output = await reporter.format_report(assessment)
-        exit_code = map_decision_to_exit_code(decision_str)
-
-        if args.debug:
-            stderr_parts.append(f"[debug] Pipeline complete, decision: {decision_str}")
-
+            coverage = getattr(report, "coverage", None)
+            debug = "[debug] Review complete" if coverage is None else f"[debug] Reviewed {len(coverage)} file(s)"
         return CliResult(
-            exit_code=exit_code,
+            exit_code=map_decision_to_exit_code(decision),
             stdout_output=output,
-            stderr_output="\n".join(stderr_parts) if stderr_parts else "",
+            stderr_output=debug,
         )
-    except Exception as e:
-        stderr_parts.append(f"Pipeline failed: {e}")
-        return CliResult(
-            exit_code=CliExitCode.ERROR, stdout_output="",
-            stderr_output="\n".join(stderr_parts),
-        )
+    except ReviewError as exc:
+        message = str(exc)
+    except pipeline.config.ConfigError as exc:
+        message = f"Failed to load review configuration ({type(exc).__name__})"
+    except (OSError, UnicodeError) as exc:
+        message = f"Failed to read local input ({type(exc).__name__})"
+    except Exception as exc:
+        message = f"Review pipeline failed ({type(exc).__name__})"
+    return CliResult(exit_code=CliExitCode.ERROR, stdout_output="", stderr_output=message)
 
 
 async def handle_trust(args: CliArgs) -> CliResult:
@@ -428,8 +401,8 @@ def main(argv: list | None = None) -> int:
             pass
         return CliExitCode.ERROR.value
 
-    except SystemExit:
-        return CliExitCode.ERROR.value
+    except SystemExit as exc:
+        return CliExitCode.PASS.value if exc.code == 0 else CliExitCode.ERROR.value
 
     except Exception as e:
         try:

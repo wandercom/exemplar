@@ -1,5 +1,5 @@
 """Assessor component: Arbiter-style trust-weighted assessment merge."""
-from assessor.assessor import (
+from .assessor import (
     # Enums
     Severity,
     ReviewDecision,
