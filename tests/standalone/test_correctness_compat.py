@@ -1,6 +1,13 @@
-"""Normative regressions for the CorrectnessReviewer public review contract."""
+"""Normative regressions for the public reviewer and review.started contracts."""
 
+import json
+import os
 import unittest
+from collections.abc import Mapping
+from contextlib import chdir
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 from uuid import uuid4
 
 from exemplar import reviewers
@@ -81,3 +88,64 @@ class CorrectnessLanguageTests(unittest.IsolatedAsyncioTestCase):
         assessment = await assess([legacy_python])
         self.unreachable_confidences(assessment, legacy_python)
         self.assertFalse(assessment.is_partial)
+
+
+class ReviewStartedTests(unittest.IsolatedAsyncioTestCase):
+    async def review_with_event_sink(self, *, fail_delivery):
+        diff = (
+            "diff --git a/answer.py b/answer.py\n"
+            "new file mode 100644\n"
+            "--- /dev/null\n"
+            "+++ b/answer.py\n"
+            "@@ -0,0 +1,3 @@\n"
+            "+def answer():\n"
+            "+    return 42\n"
+            '+    print("finished")\n'
+        )
+        received = []
+
+        async def emit_event(event):
+            if isinstance(event, Mapping):
+                event_type = event["event_type"]
+            else:
+                event_type = event.event_type
+            received.append(event_type)
+            if fail_delivery and event_type == "review.started":
+                raise OSError("event sink unavailable")
+
+        with TemporaryDirectory() as home:
+            path = Path(home) / "change.diff"
+            path.write_text(diff, encoding="utf-8")
+            environment = {"HOME": home, "PATH": os.defpath}
+            with chdir(home), patch.dict(os.environ, environment, clear=True):
+                from exemplar import cli
+
+                args = cli.CliArgs(
+                    subcommand="review",
+                    diff_file=cli.FilePath(value=str(path)),
+                    output_format="json",
+                )
+                with patch.object(cli.chronicle, "emit_event", emit_event):
+                    result = await cli.handle_review(args)
+
+        self.assertEqual(received.count("review.started"), 1, received)
+        return result.exit_code, json.loads(result.stdout_output)
+
+    async def test_real_review_delivers_started_and_survives_delivery_failure(self):
+        healthy_exit, healthy = await self.review_with_event_sink(fail_delivery=False)
+        self.assertIn("COR-006", {f["rule_id"] for f in healthy["findings"]})
+
+        failed_exit, failed = await self.review_with_event_sink(fail_delivery=True)
+        self.assertEqual(failed_exit, healthy_exit)
+        self.assertEqual(failed["decision"], healthy["decision"])
+        # Compare each finding's substance and multiplicity. Separate review
+        # attempts can allocate different identities and order their findings.
+        fields = {"rule_id", "file_path", "line_number", "severity", "confidence"}
+
+        def substantive_findings(report):
+            return [
+                {k: v for k, v in finding.items() if k in fields}
+                for finding in report["findings"]
+            ]
+
+        self.assertCountEqual(substantive_findings(failed), substantive_findings(healthy))
