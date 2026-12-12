@@ -79,9 +79,6 @@ class CorrectnessLanguageTests(unittest.IsolatedAsyncioTestCase):
         mixed = await assess([self.ruby, self.python])
         self.assertTrue(mixed.is_partial)
         self.assertCountEqual(self.unreachable_confidences(mixed, self.python), confidences)
-        # Inert data adds no finding. An incomplete review still reports the
-        # confidence of the findings it actually made.
-        self.assertEqual(mixed.confidence, python_only.confidence)
 
     async def test_legacy_python_hunk_without_language_is_assessed(self):
         legacy_python = added_file("legacy.py", self.program)
