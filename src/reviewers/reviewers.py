@@ -151,6 +151,13 @@ class DiffHunk(BaseModel):
     classifications: list[ClassificationLabel]
     language: Optional[str] = None
 
+    @property
+    def is_python(self) -> bool:
+        """Use the filename only when a caller omits the language."""
+        if self.language is not None:
+            return self.language == "python"
+        return self.file_path.lower().endswith(".py")
+
 
 class PolicyToken(BaseModel):
     """Agent-Safe policy token defining what a reviewer agent is permitted to access and do."""
@@ -278,6 +285,19 @@ class _HunkFailure(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
     file_path: str
     error_message: str
+
+
+def _python_hunks(permitted: list[DiffHunk], errors: list) -> list[DiffHunk]:
+    """Record gaps in Python-only review after the policy filter has run."""
+    applicable = []
+    for hunk in permitted:
+        if hunk.is_python:
+            applicable.append(hunk)
+        else:
+            errors.append(_HunkFailure(
+                file_path=hunk.file_path, error_message="Python checks do not cover this language",
+            ))
+    return applicable
 
 
 class FilteredHunksResult(BaseModel):
@@ -430,7 +450,10 @@ def build_assessment(
         reviewer_id=reviewer_id,
         decision=derivation.decision,
         findings=findings,
-        confidence=derivation.min_confidence,
+        confidence=(
+            Confidence.low if is_partial and stage in (ReviewStage.correctness, ReviewStage.architecture)
+            else derivation.min_confidence
+        ),
         is_partial=is_partial,
         error_message=error_message,
         partial_files=(
@@ -779,7 +802,7 @@ class CorrectnessReviewer:
         filtered = filter_hunks_by_policy(hunks, policy, self._stage)
         hunks_skipped = filtered.denied_count
 
-        for hunk in filtered.permitted:
+        for hunk in _python_hunks(filtered.permitted, errors):
             try:
                 self._analyze_hunk(hunk, findings)
             except SyntaxError:
@@ -805,7 +828,7 @@ class CorrectnessReviewer:
     def _analyze_hunk(self, hunk: DiffHunk, findings: list[Finding]) -> None:
         code = "\n".join(hunk.added_lines)
 
-        # Text-based checks always run
+        # Python text rules also apply to fragments that cannot be parsed in isolation.
         for line_idx, line in enumerate(hunk.added_lines):
             for rule_id, pattern, severity, confidence, msg in _CORRECTNESS_TEXT_PATTERNS:
                 if pattern.search(line):
@@ -820,15 +843,7 @@ class CorrectnessReviewer:
                         line_number=hunk.start_line_new + line_idx,
                     ))
 
-        # AST-based checks — graceful fallback on SyntaxError
-        try:
-            tree = ast.parse(code)
-        except SyntaxError:
-            if hunk.language == "python":
-                raise
-            return
-
-        self._check_ast(tree, hunk, findings)
+        self._check_ast(ast.parse(code), hunk, findings)
 
     def _check_ast(self, tree: ast.Module, hunk: DiffHunk, findings: list[Finding]) -> None:
         for node in ast.walk(tree):
@@ -942,7 +957,7 @@ class StyleReviewer:
         first_tab_line_idx: int | None = None
         for line_idx, line in enumerate(hunk.added_lines):
             for rule_id, pattern, severity, confidence, msg, suggestion in _STYLE_PATTERNS:
-                if rule_id == "STY-002" and hunk.language not in (None, "python"):
+                if rule_id == "STY-002" and not hunk.is_python:
                     continue
                 # Cap severity at medium for style findings
                 capped = severity if severity not in (Severity.critical, Severity.high) else Severity.medium
@@ -1015,10 +1030,10 @@ class ArchitectureReviewer:
         filtered = filter_hunks_by_policy(hunks, policy, self._stage)
         hunks_skipped = filtered.denied_count
 
-        # Collect imports across all permitted hunks for cross-hunk analysis
+        python_hunks = _python_hunks(filtered.permitted, errors)
         file_imports: dict[str, list[ImportInfo]] = {}
 
-        for hunk in filtered.permitted:
+        for hunk in python_hunks:
             try:
                 imports = self._extract_imports(hunk)
                 file_imports.setdefault(hunk.file_path, []).extend(imports)
@@ -1029,8 +1044,8 @@ class ArchitectureReviewer:
 
         # Cross-hunk analysis
         try:
-            self._check_god_modules(file_imports, filtered.permitted, findings)
-            self._check_circular_dependencies(file_imports, filtered.permitted, findings)
+            self._check_god_modules(file_imports, python_hunks, findings)
+            self._check_circular_dependencies(file_imports, python_hunks, findings)
         except Exception as exc:
             errors.append(f"{type(exc).__name__} during cross-hunk analysis")
 
