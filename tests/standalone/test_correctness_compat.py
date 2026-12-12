@@ -47,24 +47,37 @@ class CorrectnessLanguageTests(unittest.IsolatedAsyncioTestCase):
         program = ["def answer():", "    return 42", '    print("finished")']
         self.program = program
         self.python = added_file("answer.py", program, language="python")
-        self.ruby = added_file("sample.rb", ["answer = 42", "__END__", *program], language="ruby")
+        self.ruby = added_file(
+            "sample.rb", ["answer = 42", "__END__", *program], language="ruby"
+        )
 
     async def test_ruby_end_data_does_not_produce_python_unreachable_finding(self):
         assessment = await assess([self.ruby])
         self.assertNotIn("COR-006", [f.rule_id for f in assessment.findings])
+        self.assertTrue(assessment.is_partial)
+
+    def unreachable_confidences(self, assessment, python):
+        findings = [f for f in assessment.findings if f.rule_id == "COR-006"]
+        self.assertEqual(
+            {(f.hunk_id, f.file_path, f.line_number) for f in findings},
+            {(python.id, python.file_path, 3)},
+        )
+        return [f.confidence for f in findings]
 
     async def test_allowed_python_finding_survives_adding_a_ruby_hunk(self):
+        python_only = await assess([self.python])
+        self.assertFalse(python_only.is_partial)
+        confidences = self.unreachable_confidences(python_only, self.python)
+
+        mixed = await assess([self.ruby, self.python])
+        self.assertTrue(mixed.is_partial)
+        self.assertCountEqual(self.unreachable_confidences(mixed, self.python), confidences)
+        # Inert data adds no finding. An incomplete review still reports the
+        # confidence of the findings it actually made.
+        self.assertEqual(mixed.confidence, python_only.confidence)
+
+    async def test_legacy_python_hunk_without_language_is_assessed(self):
         legacy_python = added_file("legacy.py", self.program)
-        for label, python, others in [
-            ("allowed Python control", self.python, []),
-            ("legacy .py without language metadata", legacy_python, []),
-            ("mixed input", self.python, [self.ruby]),
-        ]:
-            with self.subTest(label=label):
-                assessment = await assess([*others, python])
-                locations = {
-                    (f.hunk_id, f.file_path, f.line_number)
-                    for f in assessment.findings
-                    if f.rule_id == "COR-006"
-                }
-                self.assertEqual(locations, {(python.id, python.file_path, 3)})
+        assessment = await assess([legacy_python])
+        self.unreachable_confidences(assessment, legacy_python)
+        self.assertFalse(assessment.is_partial)
