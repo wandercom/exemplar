@@ -6,7 +6,7 @@ from uuid import uuid4
 from exemplar import reviewers
 
 
-def added_file(path, language, lines):
+def added_file(path, lines, **language_metadata):
     return reviewers.DiffHunk(
         id=str(uuid4()),
         file_path=path,
@@ -20,7 +20,7 @@ def added_file(path, language, lines):
         context_after=[],
         raw_header=f"@@ -0,0 +1,{len(lines)} @@",
         classifications=["public"],
-        language=language,
+        **language_metadata,
     )
 
 
@@ -45,23 +45,26 @@ class CorrectnessLanguageTests(unittest.IsolatedAsyncioTestCase):
         # Line 3 cannot execute in Python. Ruby treats everything after
         # __END__ as data, even when the same text is a valid Python program.
         program = ["def answer():", "    return 42", '    print("finished")']
-        self.python = added_file("answer.py", "python", program)
-        self.ruby = added_file("sample.rb", "ruby", ["answer = 42", "__END__", *program])
+        self.program = program
+        self.python = added_file("answer.py", program, language="python")
+        self.ruby = added_file("sample.rb", ["answer = 42", "__END__", *program], language="ruby")
 
     async def test_ruby_end_data_does_not_produce_python_unreachable_finding(self):
         assessment = await assess([self.ruby])
         self.assertNotIn("COR-006", [f.rule_id for f in assessment.findings])
 
     async def test_allowed_python_finding_survives_adding_a_ruby_hunk(self):
-        for label, hunks in [
-            ("allowed Python control", [self.python]),
-            ("mixed input", [self.ruby, self.python]),
+        legacy_python = added_file("legacy.py", self.program)
+        for label, python, others in [
+            ("allowed Python control", self.python, []),
+            ("legacy .py without language metadata", legacy_python, []),
+            ("mixed input", self.python, [self.ruby]),
         ]:
             with self.subTest(label=label):
-                assessment = await assess(hunks)
+                assessment = await assess([*others, python])
                 locations = {
                     (f.hunk_id, f.file_path, f.line_number)
                     for f in assessment.findings
                     if f.rule_id == "COR-006"
                 }
-                self.assertEqual(locations, {(self.python.id, "answer.py", 3)})
+                self.assertEqual(locations, {(python.id, python.file_path, 3)})
