@@ -104,6 +104,7 @@ class HunkMetadata(BaseModel):
     old_range: LineRange
     new_range: LineRange
     section_header: str = ""
+    added_line_numbers: List[int] = Field(default_factory=list)
 
 
 class IntakeError(BaseModel):
@@ -415,8 +416,7 @@ async def parse_diff(raw: str) -> Tuple[List[DiffHunk], List[IntakeError]]:
         m_new = _FILE_NEW_RE.match(line)
         if m_new:
             saw_any_diff_header = True
-            if current_file is None:
-                current_file = m_new.group(1)
+            current_file = m_new.group(1).split("\t", 1)[0]
             i += 1
             continue
 
@@ -445,6 +445,8 @@ async def parse_diff(raw: str) -> Tuple[List[DiffHunk], List[IntakeError]]:
 
             context_before: List[str] = []
             added_lines: List[str] = []
+            added_line_numbers: List[int] = []
+            new_line = new_start
             removed_lines: List[str] = []
             context_after: List[str] = []
 
@@ -461,6 +463,9 @@ async def parse_diff(raw: str) -> Tuple[List[DiffHunk], List[IntakeError]]:
                         or _FILE_OLD_RE.match(hline)
                         or _FILE_NEW_RE.match(hline)):
                     break
+                if hline == r"\ No newline at end of file":
+                    i += 1
+                    continue
                 if hline.startswith("+"):
                     seen_change = True
                     # Move any accumulated context_after back to ... well,
@@ -468,6 +473,7 @@ async def parse_diff(raw: str) -> Tuple[List[DiffHunk], List[IntakeError]]:
                     # For simplicity, treat mid-hunk context as context_after
                     # when there's a subsequent change.
                     added_lines.append(hline[1:])
+                    added_line_numbers.append(new_line)
                 elif hline.startswith("-"):
                     seen_change = True
                     removed_lines.append(hline[1:])
@@ -483,6 +489,8 @@ async def parse_diff(raw: str) -> Tuple[List[DiffHunk], List[IntakeError]]:
                         context_before.append(hline)
                     else:
                         context_after.append(hline)
+                if not hline.startswith("-"):
+                    new_line += 1
                 i += 1
 
             # Check for truncation
@@ -505,6 +513,7 @@ async def parse_diff(raw: str) -> Tuple[List[DiffHunk], List[IntakeError]]:
                 old_range=LineRange(start=max(old_start, 1), count=old_count),
                 new_range=LineRange(start=max(new_start, 1), count=new_count),
                 section_header=section_header,
+                added_line_numbers=added_line_numbers,
             )
 
             hunks.append(DiffHunk(

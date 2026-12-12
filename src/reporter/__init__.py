@@ -24,6 +24,8 @@ from .reporter import (
     Assessment,
     TrustScore,
     ReviewReport,
+    LocalReviewReport,
+    FileCoverage,
     FormattedReport,
     SealVerificationResult,
     # Protocol

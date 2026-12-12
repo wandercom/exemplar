@@ -334,6 +334,9 @@ def filter_hunks_by_policy(
             if not any(fnmatch.fnmatch(fp, pat) for pat in policy.allowed_file_patterns):
                 denied += 1
                 continue
+        if not set(hunk.classifications).issubset(policy.allowed_classifications):
+            denied += 1
+            continue
         permitted.append(hunk)
 
     return FilteredHunksResult(permitted=permitted, denied_count=denied)
@@ -763,7 +766,7 @@ class CorrectnessReviewer:
         """Analyze hunks for correctness issues. PACT-KEY: COR-REVIEW-V1"""
         start_ns = time.monotonic_ns()
         findings: list[Finding] = []
-        errors: list[HunkAnalysisError] = []
+        errors: list[str] = []
 
         filtered = filter_hunks_by_policy(hunks, policy, self._stage)
         hunks_skipped = filtered.denied_count
@@ -772,15 +775,7 @@ class CorrectnessReviewer:
             try:
                 self._analyze_hunk(hunk, findings)
             except Exception as exc:
-                try:
-                    errors.append(HunkAnalysisError(
-                        file_path=FilePath(value=hunk.file_path),
-                        start_line=LineNumber(value=max(1, hunk.start_line_new)),
-                        error_type=type(exc).__name__,
-                        error_message=str(exc)[:500],
-                    ))
-                except Exception:
-                    pass
+                errors.append(f"{type(exc).__name__} while reviewing a hunk")
 
         return build_assessment(
             reviewer_id=self._reviewer_id,
@@ -815,6 +810,8 @@ class CorrectnessReviewer:
         try:
             tree = ast.parse(code)
         except SyntaxError:
+            if hunk.language == "python":
+                raise ValueError("Python hunk could not be parsed") from None
             return
 
         self._check_ast(tree, hunk, findings)
@@ -901,7 +898,7 @@ class StyleReviewer:
         """Analyze hunks for style violations. PACT-KEY: STY-REVIEW-V1"""
         start_ns = time.monotonic_ns()
         findings: list[Finding] = []
-        errors: list[HunkAnalysisError] = []
+        errors: list[str] = []
 
         filtered = filter_hunks_by_policy(hunks, policy, self._stage)
         hunks_skipped = filtered.denied_count
@@ -910,15 +907,7 @@ class StyleReviewer:
             try:
                 self._analyze_hunk(hunk, findings)
             except Exception as exc:
-                try:
-                    errors.append(HunkAnalysisError(
-                        file_path=FilePath(value=hunk.file_path),
-                        start_line=LineNumber(value=max(1, hunk.start_line_new)),
-                        error_type=type(exc).__name__,
-                        error_message=str(exc)[:500],
-                    ))
-                except Exception:
-                    pass
+                errors.append(f"{type(exc).__name__} while reviewing a hunk")
 
         return build_assessment(
             reviewer_id=self._reviewer_id,
@@ -937,6 +926,8 @@ class StyleReviewer:
         first_tab_line_idx: int | None = None
         for line_idx, line in enumerate(hunk.added_lines):
             for rule_id, pattern, severity, confidence, msg, suggestion in _STYLE_PATTERNS:
+                if rule_id == "STY-002" and hunk.language not in (None, "python"):
+                    continue
                 # Cap severity at medium for style findings
                 capped = severity if severity not in (Severity.critical, Severity.high) else Severity.medium
                 if pattern.search(line):
@@ -1003,7 +994,7 @@ class ArchitectureReviewer:
         """Analyze hunks for architectural issues. PACT-KEY: ARC-REVIEW-V1"""
         start_ns = time.monotonic_ns()
         findings: list[Finding] = []
-        errors: list[HunkAnalysisError] = []
+        errors: list[str] = []
 
         filtered = filter_hunks_by_policy(hunks, policy, self._stage)
         hunks_skipped = filtered.denied_count
@@ -1016,22 +1007,14 @@ class ArchitectureReviewer:
                 imports = self._extract_imports(hunk)
                 file_imports.setdefault(hunk.file_path, []).extend(imports)
             except Exception as exc:
-                try:
-                    errors.append(HunkAnalysisError(
-                        file_path=FilePath(value=hunk.file_path),
-                        start_line=LineNumber(value=max(1, hunk.start_line_new)),
-                        error_type=type(exc).__name__,
-                        error_message=str(exc)[:500],
-                    ))
-                except Exception:
-                    pass
+                errors.append(f"{type(exc).__name__} while reviewing a hunk")
 
         # Cross-hunk analysis
         try:
             self._check_god_modules(file_imports, filtered.permitted, findings)
             self._check_circular_dependencies(file_imports, filtered.permitted, findings)
-        except Exception:
-            pass
+        except Exception as exc:
+            errors.append(f"{type(exc).__name__} during cross-hunk analysis")
 
         return build_assessment(
             reviewer_id=self._reviewer_id,

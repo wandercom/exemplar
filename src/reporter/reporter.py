@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from enum import StrEnum
 from typing import Any, Callable, Optional, Protocol, runtime_checkable
 
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 # ---------------------------------------------------------------------------
 # Module constant
@@ -277,6 +277,29 @@ class ReviewReport(BaseModel):
     metadata: dict[str, str]
 
 
+class FileCoverage(BaseModel):
+    """Hunks submitted to each applicable reviewer, counted after policy filtering."""
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    file_path: str
+    language: str
+    hunks: int
+    stages: list[str]
+    submitted_hunks: dict[str, int]
+    partial_stages: list[str]
+
+
+class SnapshotAssessment(Assessment):
+    # Runtime measurements are not part of a reproducible diff review.
+    duration_ms: int = Field(default=0, exclude=True)
+
+
+class LocalReviewReport(ReviewReport):
+    """Sealable snapshot of a local advisory run, including its scope."""
+    assessments: list[SnapshotAssessment]
+    coverage: list[FileCoverage]
+    limitations: list[str]
+
+
 class FormattedReport(BaseModel):
     model_config = ConfigDict(frozen=True)
     content: str
@@ -363,7 +386,7 @@ def canonicalize(report: ReviewReport) -> bytes:
 
 async def seal_report(
     report: ReviewReport,
-    chain_store: SealChainStoreProtocol,
+    chain_store: SealChainStoreProtocol | None,
     sealer_id: SealerId | str,
     timestamp: Iso8601Timestamp | str | None = None,
     chronicler_callback: Callable | None = None,
@@ -392,7 +415,7 @@ async def seal_report(
 
     # Read previous hash from chain store
     try:
-        prev_result = chain_store.get_previous_hash()
+        prev_result = chain_store.get_previous_hash() if chain_store is not None else None
         if inspect.isawaitable(prev_result):
             prev_result = await prev_result
         previous_hash: str | None = prev_result
@@ -417,9 +440,10 @@ async def seal_report(
 
     # Persist to chain store
     try:
-        write_result = chain_store.append_seal(seal)
-        if inspect.isawaitable(write_result):
-            await write_result
+        if chain_store is not None:
+            write_result = chain_store.append_seal(seal)
+            if inspect.isawaitable(write_result):
+                await write_result
     except Exception as e:
         raise ReporterChainStoreError(
             f"append_seal failed for report {report.id}: {e}"
@@ -535,6 +559,22 @@ def render_json(report: ReviewReport) -> str:
         ) from e
 
 
+def _scope_lines(report: ReviewReport) -> list[str]:
+    if not isinstance(report, LocalReviewReport):
+        return []
+    lines = ["## Coverage", ""]
+    for row in report.coverage:
+        stages = ", ".join(
+            f"{stage} ({row.submitted_hunks[stage]}/{row.hunks} hunks"
+            + (", partial)" if stage in row.partial_stages else ")")
+            for stage in row.stages
+        )
+        lines.append(f"- `{row.file_path}` ({row.language}) — {stages or 'no checks ran'}")
+    lines.extend(["", "## Limitations", ""])
+    lines.extend(f"- {note}" for note in report.limitations)
+    return [*lines, ""]
+
+
 def render_markdown(report: ReviewReport, timestamp: Any) -> str:
     """Markdown with severity badges, stage grouping, and summary table."""
     ts_str = _resolve_timestamp(timestamp)
@@ -546,8 +586,11 @@ def render_markdown(report: ReviewReport, timestamp: Any) -> str:
         lines.append(f"**Decision:** {report.decision}")
         lines.append(f"**Confidence:** {report.confidence}")
         lines.append(f"**Summary:** {report.summary}")
-        lines.append(f"**Generated:** {ts_str}")
+        label = "Snapshot epoch" if isinstance(report, LocalReviewReport) else "Generated"
+        lines.append(f"**{label}:** {ts_str}")
         lines.append("")
+
+        lines.extend(_scope_lines(report))
 
         # Summary statistics table
         severity_counts: dict[Severity, int] = {s: 0 for s in Severity}
@@ -629,8 +672,11 @@ def render_github(report: ReviewReport, timestamp: Any) -> str:
             f"**Decision:** {report.decision} | **Confidence:** {report.confidence}"
         )
         lines.append(f"**Summary:** {report.summary}")
-        lines.append(f"**Generated:** {ts_str}")
+        label = "Snapshot epoch" if isinstance(report, LocalReviewReport) else "Generated"
+        lines.append(f"**{label}:** {ts_str}")
         lines.append("")
+
+        lines.extend(_scope_lines(report))
 
         # Collapsible sections per stage
         stage_order = list(ReviewStage)
