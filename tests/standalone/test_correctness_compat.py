@@ -31,10 +31,10 @@ def added_file(path, lines, **language_metadata):
     )
 
 
-async def assess(hunks):
-    policy = reviewers.PolicyToken(
+def policy_for(reviewer_id):
+    return reviewers.PolicyToken(
         token_id=str(uuid4()),
-        reviewer_id="correctness",
+        reviewer_id=reviewer_id,
         allowed_file_patterns=["*"],
         denied_file_patterns=[],
         allowed_classifications=["public"],
@@ -42,8 +42,11 @@ async def assess(hunks):
         issued_at="2020-01-01T00:00:00Z",
         expires_at=None,
     )
+
+
+async def assess_correctness(hunks):
     return await reviewers.CorrectnessReviewer().review(
-        hunks, policy, reviewers.ReviewRequestId(value=str(uuid4()))
+        hunks, policy_for("correctness"), reviewers.ReviewRequestId(value=str(uuid4()))
     )
 
 
@@ -59,7 +62,7 @@ class CorrectnessLanguageTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_ruby_end_data_does_not_produce_python_unreachable_finding(self):
-        assessment = await assess([self.ruby])
+        assessment = await assess_correctness([self.ruby])
         self.assertNotIn("COR-006", [f.rule_id for f in assessment.findings])
         self.assertTrue(assessment.is_partial)
 
@@ -72,19 +75,62 @@ class CorrectnessLanguageTests(unittest.IsolatedAsyncioTestCase):
         return [f.confidence for f in findings]
 
     async def test_allowed_python_finding_survives_adding_a_ruby_hunk(self):
-        python_only = await assess([self.python])
+        python_only = await assess_correctness([self.python])
         self.assertFalse(python_only.is_partial)
         confidences = self.unreachable_confidences(python_only, self.python)
 
-        mixed = await assess([self.ruby, self.python])
+        mixed = await assess_correctness([self.ruby, self.python])
         self.assertTrue(mixed.is_partial)
         self.assertCountEqual(self.unreachable_confidences(mixed, self.python), confidences)
+        # BUILD-ASSESSMENT-V1 derives aggregate confidence from findings.
+        self.assertEqual(mixed.confidence, python_only.confidence)
 
     async def test_legacy_python_hunk_without_language_is_assessed(self):
         legacy_python = added_file("legacy.py", self.program)
-        assessment = await assess([legacy_python])
+        assessment = await assess_correctness([legacy_python])
         self.unreachable_confidences(assessment, legacy_python)
         self.assertFalse(assessment.is_partial)
+
+
+class ArchitectureLanguageTests(unittest.IsolatedAsyncioTestCase):
+    async def test_python_import_cycle_survives_ruby_data(self):
+        async def assess_imports(hunks):
+            return await reviewers.ArchitectureReviewer().review(
+                hunks,
+                policy_for("architecture"),
+                reviewers.ReviewRequestId(value=str(uuid4())),
+            )
+
+        alpha = added_file("alpha.py", ["import beta"], language="python")
+        leaf = added_file("leaf.py", ["value = 1"], language="python")
+        beta_open = added_file("beta.py", ["import leaf"], language="python")
+        beta_closed = added_file("beta.py", ["import alpha"], language="python")
+        acyclic = await assess_imports([alpha, beta_open, leaf])
+        cyclic = await assess_imports([alpha, beta_closed, leaf])
+
+        # Both graphs contain two ordinary local imports. Only redirecting
+        # beta's edge to alpha closes a cycle. Either participant can report it.
+        participants = {"alpha.py", "beta.py"}
+        cycle_rules = {
+            f.rule_id for f in cyclic.findings if f.file_path in participants
+        } - {f.rule_id for f in acyclic.findings}
+        self.assertTrue(cycle_rules, "Closing the Python cycle produced no new import finding")
+
+        ruby_files = [
+            added_file("amber.rb", ["__END__", "import birch"], language="ruby"),
+            added_file("birch.rb", ["__END__", "import amber"], language="ruby"),
+        ]
+        mixed = await assess_imports([*ruby_files, alpha, beta_closed, leaf])
+        self.assertTrue(
+            any(f.rule_id in cycle_rules and f.file_path in participants for f in mixed.findings),
+            "The real Python cycle disappeared on mixed input",
+        )
+        # These Ruby files consist entirely of the data marker and inert text.
+        ruby_paths = {hunk.file_path for hunk in ruby_files}
+        self.assertEqual(
+            [(f.rule_id, f.file_path) for f in mixed.findings if f.file_path in ruby_paths],
+            [],
+        )
 
 
 class ReviewStartedTests(unittest.IsolatedAsyncioTestCase):
