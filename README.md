@@ -45,7 +45,7 @@ The assessor uses the configured trust weights and score thresholds. With defaul
 
 ## Reports and seals
 
-The JSON report includes an individual SHA-256 seal over the report, including coverage and limitations. Each invocation starts its own seal with a null previous hash. The CLI writes no seal chain, review history, trust updates or event log. Snapshots use a fixed Unix epoch and omit measured stage durations so the same diff and configuration produce reproducible output. The epoch fields carry no wall-clock audit time.
+The JSON report includes an individual SHA-256 seal over the report, including coverage and limitations. Each invocation starts its own seal with a null previous hash. Review start and circuit stage events go to the local `chronicle_log_path` (default `.exemplar/chronicle.jsonl`) on a best-effort basis. The CLI writes no seal chain, review history or trust updates. Snapshots use a fixed Unix epoch and omit measured stage durations so the same diff and configuration produce reproducible output. The epoch fields carry no wall-clock audit time.
 
 A saved JSON report can be verified with the installed package.
 

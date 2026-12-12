@@ -2,8 +2,13 @@
 from __future__ import annotations
 
 from collections import Counter
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from hashlib import sha256
-from uuid import NAMESPACE_URL, uuid5
+from pathlib import Path
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from pydantic import BaseModel, ConfigDict
 
@@ -21,6 +26,52 @@ _LOCAL_STAGES = {"correctness", "style", "architecture"}
 
 class ReviewError(ValueError):
     """A diagnostic safe to print without echoing configuration or diff content."""
+
+
+@dataclass(frozen=True)
+class _ReviewOptions:
+    config: config.ExemplarConfig
+    output_format: str
+
+
+# Keep the one-argument CLI ports independent across simultaneous async reviews.
+_options: ContextVar[_ReviewOptions] = ContextVar("local_review_options")
+
+
+@contextmanager
+def review_options(cfg: config.ExemplarConfig, output_format: str):
+    token = _options.set(_ReviewOptions(cfg, output_format))
+    try:
+        yield
+    finally:
+        _options.reset(token)
+
+
+def load_config(path: str | None) -> config.ExemplarConfig:
+    return config.load_config(Path(path) if path is not None else None)
+
+
+def _request_id(raw: str) -> str:
+    digest = sha256(raw.encode("utf-8")).hexdigest()
+    return str(uuid5(NAMESPACE_URL, f"exemplar:diff:{digest}"))
+
+
+class LocalChronicle:
+    """Adapt CLI dictionaries and circuit stage events to the offline Chronicler."""
+
+    async def emit_event(self, event: dict) -> None:
+        await self.emit(governance.ChroniclerEvent.model_validate(event))
+
+    async def emit(self, event: governance.ChroniclerEvent | circuit.ChroniclerEvent) -> None:
+        path = Path(_options.get().config.chronicle_log_path)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            await governance.Chronicler(str(path)).emit(event)
+        except OSError:
+            pass  # A local event sink is best effort.
+
+
+chronicle = LocalChronicle()
 
 
 class _DiffText(BaseModel):
@@ -157,8 +208,22 @@ def _coverage(
     return rows
 
 
-async def run_local_review(raw: str, cfg: config.ExemplarConfig) -> reporter.LocalReviewReport:
-    """Run the local pipeline. PACT:exemplar:cli:run_local_review"""
+@dataclass
+class ParsedReview:
+    request: circuit.ReviewRequest
+    line_numbers: dict[str, list[int]]
+    incomplete: list[str]
+
+
+@dataclass
+class RoutedReview:
+    parsed: ParsedReview
+    adapters: dict[str, _ReviewerStage]
+    assessments: list[circuit.Assessment]
+
+
+async def parse_diff(raw: str) -> ParsedReview:
+    cfg = _options.get().config
     ledger = intake.LedgerConfig.model_validate(cfg.ledger.model_dump(exclude_none=True))
     result = await intake.run_intake(_DiffText(text=raw), ledger)
     if any(e.phase != intake.IntakePhase.parse for e in result.errors):
@@ -180,17 +245,30 @@ async def run_local_review(raw: str, cfg: config.ExemplarConfig) -> reporter.Loc
     for hunk in request_data["hunks"]:
         if not hunk["classifications"]:
             hunk["classifications"] = [cfg.ledger.default_label.value]
-    digest = sha256(raw.encode("utf-8")).hexdigest()
-    request_data["id"] = str(uuid5(NAMESPACE_URL, f"exemplar:diff:{digest}"))
+    request_data["id"] = _request_id(raw)
     request = circuit.ReviewRequest.model_validate(request_data)
     line_numbers = {h.id: h.metadata.added_line_numbers for h in result.review_request.hunks}
-    plan, adapters = _routing(cfg, line_numbers, any(h.language == "python" for h in request.hunks))
+    return ParsedReview(request, line_numbers, incomplete)
+
+
+async def route_stages(parsed: ParsedReview) -> RoutedReview:
+    request = parsed.request
+    plan, adapters = _routing(
+        _options.get().config, parsed.line_numbers, any(h.language == "python" for h in request.hunks),
+    )
     routed = []
     if adapters:
-        routed = await circuit.BatonCircuitRouter(plan, adapters).run(request)
+        routed = await circuit.BatonCircuitRouter(plan, adapters, chronicler=chronicle).run(request)
+    return RoutedReview(parsed, adapters, routed)
 
+
+async def assess(routed: RoutedReview) -> reporter.LocalReviewReport:
+    cfg = _options.get().config
+    request = routed.parsed.request
+    adapters = routed.adapters
+    incomplete = list(routed.parsed.incomplete)
     assessments = []
-    for a in routed:
+    for a in routed.assessments:
         data = a.model_dump()
         data.update(id=f"{request.id}/{a.stage.value}", created_at=_SNAPSHOT_EPOCH)
         assessments.append(assessor.Assessment.model_validate(data))
@@ -210,6 +288,7 @@ async def run_local_review(raw: str, cfg: config.ExemplarConfig) -> reporter.Loc
     )
     rows = _coverage(request, adapters, assessments, incomplete)
     limits = [
+        "Static review only. Changed code and tests are not executed.",
         "Style checks use added text. Correctness and import checks are available only for Python.",
         "Security review is outside this advisory run. The individual report seal has no persisted history.",
         *dict.fromkeys(incomplete),
@@ -223,3 +302,32 @@ async def run_local_review(raw: str, cfg: config.ExemplarConfig) -> reporter.Loc
         data["summary"] = f"Incomplete review with {len(merged.findings)} finding(s)."
     report = reporter.LocalReviewReport.model_validate(data)
     return await reporter.seal_report(report, None, "exemplar-local", _SNAPSHOT_EPOCH)
+
+
+async def format_report(assessment: reporter.LocalReviewReport) -> str:
+    fmt = reporter.OutputFormat(_options.get().output_format)
+    return reporter.format_report(assessment, fmt, assessment.created_at).content
+
+
+async def assess_diff(raw, *, emit_event, parse_diff, route_stages, assess):
+    try:
+        await emit_event({
+            "event_type": "review.started",
+            "event_id": str(uuid4()),
+            "review_request_id": _request_id(raw),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        })
+    except Exception:
+        pass  # Event delivery cannot change the result of review.
+    parsed = await parse_diff(raw)
+    routed = await route_stages(parsed)
+    return await assess(routed)
+
+
+async def run_local_review(raw: str, cfg: config.ExemplarConfig) -> reporter.LocalReviewReport:
+    """Run the local pipeline. PACT:exemplar:cli:run_local_review"""
+    with review_options(cfg, "json"):
+        return await assess_diff(
+            raw, emit_event=chronicle.emit_event, parse_diff=parse_diff,
+            route_stages=route_stages, assess=assess,
+        )

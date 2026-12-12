@@ -12,19 +12,40 @@ import asyncio
 import json
 import re
 import sys
+from collections.abc import Mapping
 from enum import IntEnum, Enum
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Optional
 
 from pydantic import BaseModel, ConfigDict, field_validator
 
 
 if __package__ == "cli":  # Legacy standalone component imports from src/.
-    import assessor, config, learner, reporter
+    import learner
 else:
-    from .. import assessor, config, learner, reporter
+    from .. import learner
 
+from . import pipeline
 from .pipeline import ReviewError, run_local_review
+
+class _ComponentAdapter(SimpleNamespace):
+    """Adapt the review calls while retaining the component's other entry points."""
+
+    def __init__(self, component, **operations):
+        super().__init__(**operations)
+        self._component = component
+
+    def __getattr__(self, name):
+        return getattr(self._component, name)
+
+
+config = _ComponentAdapter(pipeline.config, load_config=pipeline.load_config)
+chronicle = pipeline.chronicle
+intake = _ComponentAdapter(pipeline.intake, parse_diff=pipeline.parse_diff)
+circuit = _ComponentAdapter(pipeline.circuit, route_stages=pipeline.route_stages)
+assessor = _ComponentAdapter(pipeline.assessor, assess=pipeline.assess)
+reporter = _ComponentAdapter(pipeline.reporter, format_report=pipeline.format_report)
 
 
 # ---------------------------------------------------------------------------
@@ -213,18 +234,29 @@ async def handle_review(args: CliArgs) -> CliResult:
     if args.diff_file is None:
         return CliResult(exit_code=CliExitCode.ERROR, stdout_output="", stderr_output="Missing diff file")
     try:
-        cfg = config.load_config(Path(args.config_path.value) if args.config_path else None)
+        cfg = config.load_config(args.config_path.value if args.config_path else None)
         raw = Path(args.diff_file.value).read_text(encoding="utf-8")
-        report = await run_local_review(raw, cfg)
-        output = reporter.format_report(report, reporter.OutputFormat(args.output_format.value), report.created_at)
+        with pipeline.review_options(cfg, args.output_format.value):
+            report = await pipeline.assess_diff(
+                raw, emit_event=chronicle.emit_event, parse_diff=intake.parse_diff,
+                route_stages=circuit.route_stages, assess=assessor.assess,
+            )
+            output = await reporter.format_report(report)
+        decision = report["decision"] if isinstance(report, Mapping) else getattr(report, "decision", report)
+        if isinstance(decision, Enum):
+            decision = decision.value
+        debug = ""
+        if args.debug:
+            coverage = getattr(report, "coverage", None)
+            debug = "[debug] Review complete" if coverage is None else f"[debug] Reviewed {len(coverage)} file(s)"
         return CliResult(
-            exit_code=map_decision_to_exit_code(report.decision.value),
-            stdout_output=output.content,
-            stderr_output=f"[debug] Reviewed {len(report.coverage)} file(s)" if args.debug else "",
+            exit_code=map_decision_to_exit_code(decision),
+            stdout_output=output,
+            stderr_output=debug,
         )
     except ReviewError as exc:
         message = str(exc)
-    except config.ConfigError as exc:
+    except pipeline.config.ConfigError as exc:
         message = f"Failed to load review configuration ({type(exc).__name__})"
     except (OSError, UnicodeError) as exc:
         message = f"Failed to read local input ({type(exc).__name__})"
