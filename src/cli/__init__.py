@@ -19,7 +19,11 @@ from typing import Optional
 from pydantic import BaseModel, ConfigDict, field_validator
 
 
-from exemplar import assessor, config, learner, reporter
+if __package__ == "cli":  # Legacy standalone component imports from src/.
+    import assessor, config, learner, reporter
+else:
+    from .. import assessor, config, learner, reporter
+
 from .pipeline import ReviewError, run_local_review
 
 

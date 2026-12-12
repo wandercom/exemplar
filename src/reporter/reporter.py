@@ -289,12 +289,14 @@ class FileCoverage(BaseModel):
 
 
 class SnapshotAssessment(Assessment):
+    model_config = ConfigDict(frozen=True, extra="forbid")
     # Runtime measurements are not part of a reproducible diff review.
     duration_ms: int = Field(default=0, exclude=True)
 
 
 class LocalReviewReport(ReviewReport):
     """Sealable snapshot of a local advisory run, including its scope."""
+    model_config = ConfigDict(frozen=True, extra="forbid")
     assessments: list[SnapshotAssessment]
     coverage: list[FileCoverage]
     limitations: list[str]

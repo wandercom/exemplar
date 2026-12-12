@@ -2,11 +2,15 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass
 from hashlib import sha256
 from uuid import NAMESPACE_URL, uuid5
 
-from exemplar import assessor, circuit, config, intake, reporter, reviewers, schemas
+from pydantic import BaseModel, ConfigDict
+
+if __package__ == "cli":  # Legacy standalone component imports from src/.
+    import assessor, circuit, config, governance, intake, reporter, reviewers, schemas
+else:
+    from .. import assessor, circuit, config, governance, intake, reporter, reviewers, schemas
 
 
 # A reproducible snapshot has no wall-clock timestamp or measured durations.
@@ -19,21 +23,13 @@ class ReviewError(ValueError):
     """A diagnostic safe to print without echoing configuration or diff content."""
 
 
-@dataclass(frozen=True)
-class _DiffText:
+class _DiffText(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
     text: str
-    kind = intake.DiffSourceKind.file
+    kind: intake.DiffSourceKind = intake.DiffSourceKind.file
 
     async def read(self) -> str:
         return self.text
-
-
-def _patterns(patterns: list[str]) -> list[str]:
-    # A leading recursive directory glob also spans zero directories.
-    # Apply the same expansion to both halves of the deny-wins filter.
-    return list(dict.fromkeys([
-        *patterns, *(p[3:] for p in patterns if p.startswith("**/")),
-    ]))
 
 
 class _ReviewerStage:
@@ -45,15 +41,17 @@ class _ReviewerStage:
         self.policy = reviewers.PolicyToken(
             token_id=f"local-{settings.stage}", reviewer_id=self.reviewer.reviewer_id,
             issued_at=_SNAPSHOT_EPOCH, max_severity=settings.max_severity.value,
-            allowed_file_patterns=_patterns(settings.allowed_file_patterns),
-            denied_file_patterns=_patterns(settings.denied_file_patterns),
+            allowed_file_patterns=settings.allowed_file_patterns,
+            denied_file_patterns=settings.denied_file_patterns,
             allowed_classifications=[
                 label.value for label in settings.allowed_classifications
                 if label == config.ClassificationLabel.public
             ],
         )
+        self.scope = governance.PolicyToken.model_validate(self.policy.model_dump(mode="json"))
         self.submitted: Counter[str] = Counter()
         self.denied: Counter[str] = Counter()
+        self.partial_files: set[str] | None = None
 
     async def review(self, request: circuit.ReviewRequest) -> circuit.Assessment:
         # The router logs exception messages. Only source-free diagnostics cross
@@ -66,17 +64,22 @@ class _ReviewerStage:
     async def _review(self, request: circuit.ReviewRequest) -> circuit.Assessment:
         stage = self.reviewer.stage
         candidates = [
-            reviewers.DiffHunk.model_validate(hunk, from_attributes=True)
+            governance.DiffHunk.model_validate(hunk.model_dump(
+                mode="json", exclude={"context_before", "context_after", "removed_lines", "raw_header"},
+            ))
             for hunk in request.hunks if hunk.added_lines
             and (stage == reviewers.ReviewStage.style or hunk.language == "python")
         ]
-        allowed = reviewers.filter_hunks_by_policy(candidates, self.policy, stage).permitted
+        permitted = governance.filter_hunks(candidates, self.scope).allowed_hunks
+        allowed = [reviewers.DiffHunk.model_validate(h.model_dump(mode="json")) for h in permitted]
         self.submitted.update(h.file_path for h in allowed)
         self.denied = Counter(h.file_path for h in candidates) - self.submitted
 
         assessment = await self.reviewer.review(
             allowed, self.policy, reviewers.ReviewRequestId(value=request.id)
         )
+        if assessment.partial_files is not None:
+            self.partial_files = set(assessment.partial_files)
         starts = {h.id: h.start_line_new for h in allowed}
         findings = []
         ceiling = schemas.Severity(self.policy.max_severity)
@@ -98,7 +101,9 @@ class _ReviewerStage:
         )
 
 
-def _routing(cfg: config.ExemplarConfig, line_numbers: dict[str, list[int]], has_python: bool):
+def _routing(
+    cfg: config.ExemplarConfig, line_numbers: dict[str, list[int]], has_python: bool,
+) -> tuple[circuit.CircuitConfig, dict[str, _ReviewerStage]]:
     adapters = {}
     for name in cfg.circuit.stages:
         if name in _PIPELINE_STEPS or name == "security":
@@ -119,12 +124,16 @@ def _routing(cfg: config.ExemplarConfig, line_numbers: dict[str, list[int]], has
     return plan, adapters
 
 
-def _coverage(request, adapters, assessments, incomplete):
+def _coverage(
+    request: circuit.ReviewRequest, adapters: dict[str, _ReviewerStage],
+    assessments: list[assessor.Assessment], incomplete: list[str],
+) -> list[reporter.FileCoverage]:
     counts = Counter(h.file_path for h in request.hunks)
     language = {h.file_path: h.language for h in request.hunks}
     partial = {a.stage.value for a in assessments if a.is_partial}
-    for name in sorted(partial):
-        incomplete.append(f"The {name} reviewer returned a partial assessment.")
+    for assessment in assessments:
+        if assessment.is_partial:
+            incomplete.append(f"Partial {assessment.stage.value} assessment: {assessment.error_message}.")
     for name, stage in adapters.items():
         for path, denied in sorted(stage.denied.items()):
             incomplete.append(f"{path}: policy excluded {denied} hunk(s) from {name} review.")
@@ -140,7 +149,10 @@ def _coverage(request, adapters, assessments, incomplete):
         rows.append(reporter.FileCoverage(
             file_path=path, language=language[path], hunks=count,
             stages=list(submitted), submitted_hunks=submitted,
-            partial_stages=[name for name in submitted if name in partial],
+            partial_stages=[
+                name for name in submitted if name in partial
+                and (adapters[name].partial_files is None or path in adapters[name].partial_files)
+            ],
         ))
     return rows
 
@@ -148,12 +160,17 @@ def _coverage(request, adapters, assessments, incomplete):
 async def run_local_review(raw: str, cfg: config.ExemplarConfig) -> reporter.LocalReviewReport:
     """Run the local pipeline. PACT:exemplar:cli:run_local_review"""
     ledger = intake.LedgerConfig.model_validate(cfg.ledger.model_dump(exclude_none=True))
-    result = await intake.run_intake(_DiffText(raw), ledger)
-    if not result.hunk_count:
-        raise ReviewError("Intake found no reviewable text hunks in the unified diff")
+    result = await intake.run_intake(_DiffText(text=raw), ledger)
     if any(e.phase != intake.IntakePhase.parse for e in result.errors):
         raise ReviewError("Intake could not read or classify the diff")
-    incomplete = [f"Partial diff parse: {e.message}" for e in result.errors]
+    incomplete = [
+        f"Partial diff parse at line {e.line_number}: {e.message}" if e.line_number
+        else f"Partial diff parse: {e.message}"
+        for e in result.errors
+    ]
+    if not result.hunk_count:
+        detail = " ".join(dict.fromkeys(incomplete)) or "No text hunks found."
+        raise ReviewError(f"Intake could not review this diff. {detail}")
     if result.warnings:
         incomplete.append("Intake reported a processing warning.")
 
@@ -168,14 +185,14 @@ async def run_local_review(raw: str, cfg: config.ExemplarConfig) -> reporter.Loc
     request = circuit.ReviewRequest.model_validate(request_data)
     line_numbers = {h.id: h.metadata.added_line_numbers for h in result.review_request.hunks}
     plan, adapters = _routing(cfg, line_numbers, any(h.language == "python" for h in request.hunks))
-    routed = await circuit.BatonCircuitRouter(plan, adapters).run(request) if adapters else []
+    routed = []
+    if adapters:
+        routed = await circuit.BatonCircuitRouter(plan, adapters).run(request)
 
     assessments = []
     for a in routed:
         data = a.model_dump()
         data.update(id=f"{request.id}/{a.stage.value}", created_at=_SNAPSHOT_EPOCH)
-        if a.is_partial:
-            data["error_message"] = f"{a.stage.value} analysis incomplete"
         assessments.append(assessor.Assessment.model_validate(data))
     trust = [
         assessor.TrustScore(reviewer_id=name, stage=name, updated_at=_SNAPSHOT_EPOCH,
@@ -193,7 +210,7 @@ async def run_local_review(raw: str, cfg: config.ExemplarConfig) -> reporter.Loc
     )
     rows = _coverage(request, adapters, assessments, incomplete)
     limits = [
-        "Local static review of added lines. Style uses text rules; correctness and import analysis apply only to Python.",
+        "Style checks use added text. Correctness and import checks are available only for Python.",
         "Security review is outside this advisory run. The individual report seal has no persisted history.",
         *dict.fromkeys(incomplete),
     ]

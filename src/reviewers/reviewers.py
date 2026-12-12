@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Optional, Protocol, runtime_checkable
 
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 # ── Enums ──────────────────────────────────────────────
@@ -193,6 +193,7 @@ class Assessment(BaseModel):
     confidence: Confidence
     is_partial: bool
     error_message: Optional[str] = None
+    partial_files: list[str] | None = Field(default=None, exclude=True)
     duration_ms: int
     created_at: str
 
@@ -273,6 +274,12 @@ class HunkAnalysisError(BaseModel):
         return v
 
 
+class _HunkFailure(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    file_path: str
+    error_message: str
+
+
 class FilteredHunksResult(BaseModel):
     """Result of filtering hunks by policy."""
     model_config = ConfigDict(frozen=True)
@@ -334,9 +341,6 @@ def filter_hunks_by_policy(
             if not any(fnmatch.fnmatch(fp, pat) for pat in policy.allowed_file_patterns):
                 denied += 1
                 continue
-        if not set(hunk.classifications).issubset(policy.allowed_classifications):
-            denied += 1
-            continue
         permitted.append(hunk)
 
     return FilteredHunksResult(permitted=permitted, denied_count=denied)
@@ -414,10 +418,10 @@ def build_assessment(
     is_partial = len(errors) > 0
     error_message: Optional[str] = None
     if errors:
-        error_message = "; ".join(
+        error_message = "; ".join(dict.fromkeys(
             str(e.error_message) if hasattr(e, "error_message") else str(e)
             for e in errors
-        )
+        ))
 
     return Assessment(
         id=assessment_id,
@@ -429,6 +433,10 @@ def build_assessment(
         confidence=derivation.min_confidence,
         is_partial=is_partial,
         error_message=error_message,
+        partial_files=(
+            sorted({e.file_path for e in errors})
+            if errors and all(isinstance(e, _HunkFailure) for e in errors) else None
+        ),
         duration_ms=duration_ms,
         created_at=datetime.now(timezone.utc).isoformat(),
     )
@@ -766,7 +774,7 @@ class CorrectnessReviewer:
         """Analyze hunks for correctness issues. PACT-KEY: COR-REVIEW-V1"""
         start_ns = time.monotonic_ns()
         findings: list[Finding] = []
-        errors: list[str] = []
+        errors: list[_HunkFailure] = []
 
         filtered = filter_hunks_by_policy(hunks, policy, self._stage)
         hunks_skipped = filtered.denied_count
@@ -774,8 +782,14 @@ class CorrectnessReviewer:
         for hunk in filtered.permitted:
             try:
                 self._analyze_hunk(hunk, findings)
+            except SyntaxError:
+                errors.append(_HunkFailure(
+                    file_path=hunk.file_path, error_message="Python AST unavailable for the added lines",
+                ))
             except Exception as exc:
-                errors.append(f"{type(exc).__name__} while reviewing a hunk")
+                errors.append(_HunkFailure(
+                    file_path=hunk.file_path, error_message=f"{type(exc).__name__} while reviewing a hunk",
+                ))
 
         return build_assessment(
             reviewer_id=self._reviewer_id,
@@ -811,7 +825,7 @@ class CorrectnessReviewer:
             tree = ast.parse(code)
         except SyntaxError:
             if hunk.language == "python":
-                raise ValueError("Python hunk could not be parsed") from None
+                raise
             return
 
         self._check_ast(tree, hunk, findings)
@@ -898,7 +912,7 @@ class StyleReviewer:
         """Analyze hunks for style violations. PACT-KEY: STY-REVIEW-V1"""
         start_ns = time.monotonic_ns()
         findings: list[Finding] = []
-        errors: list[str] = []
+        errors: list[_HunkFailure] = []
 
         filtered = filter_hunks_by_policy(hunks, policy, self._stage)
         hunks_skipped = filtered.denied_count
@@ -907,7 +921,9 @@ class StyleReviewer:
             try:
                 self._analyze_hunk(hunk, findings)
             except Exception as exc:
-                errors.append(f"{type(exc).__name__} while reviewing a hunk")
+                errors.append(_HunkFailure(
+                    file_path=hunk.file_path, error_message=f"{type(exc).__name__} while reviewing a hunk",
+                ))
 
         return build_assessment(
             reviewer_id=self._reviewer_id,
@@ -994,7 +1010,7 @@ class ArchitectureReviewer:
         """Analyze hunks for architectural issues. PACT-KEY: ARC-REVIEW-V1"""
         start_ns = time.monotonic_ns()
         findings: list[Finding] = []
-        errors: list[str] = []
+        errors: list[_HunkFailure | str] = []
 
         filtered = filter_hunks_by_policy(hunks, policy, self._stage)
         hunks_skipped = filtered.denied_count
@@ -1007,7 +1023,9 @@ class ArchitectureReviewer:
                 imports = self._extract_imports(hunk)
                 file_imports.setdefault(hunk.file_path, []).extend(imports)
             except Exception as exc:
-                errors.append(f"{type(exc).__name__} while reviewing a hunk")
+                errors.append(_HunkFailure(
+                    file_path=hunk.file_path, error_message=f"{type(exc).__name__} while reviewing a hunk",
+                ))
 
         # Cross-hunk analysis
         try:
