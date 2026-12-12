@@ -235,10 +235,15 @@ async def handle_review(args: CliArgs) -> CliResult:
         return CliResult(exit_code=CliExitCode.ERROR, stdout_output="", stderr_output="Missing diff file")
     try:
         cfg = config.load_config(args.config_path.value if args.config_path else None)
-        async with pipeline.review_attempt(cfg, args.output_format.value, chronicle.emit_event):
-            raw = Path(args.diff_file.value).read_text(encoding="utf-8")
+        with pipeline.review_options(cfg, args.output_format.value):
+            try:
+                raw = Path(args.diff_file.value).read_text(encoding="utf-8")
+            except (OSError, UnicodeError):
+                await pipeline.emit_review_started(None, chronicle.emit_event)
+                raise
             report = await pipeline.assess_diff(
-                raw, parse_diff=intake.parse_diff, route_stages=circuit.route_stages, assess=assessor.assess,
+                raw, emit_event=chronicle.emit_event, parse_diff=intake.parse_diff,
+                route_stages=circuit.route_stages, assess=assessor.assess,
             )
             output = await reporter.format_report(report)
         decision = report["decision"] if isinstance(report, Mapping) else getattr(report, "decision", report)

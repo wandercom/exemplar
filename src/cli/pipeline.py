@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from contextlib import asynccontextmanager
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -32,27 +32,16 @@ class ReviewError(ValueError):
 class _ReviewOptions:
     config: config.ExemplarConfig
     output_format: str
-    attempt_id: str
 
 
 # Keep the one-argument CLI ports independent across simultaneous async reviews.
 _options: ContextVar[_ReviewOptions] = ContextVar("local_review_options")
 
 
-@asynccontextmanager
-async def review_attempt(cfg: config.ExemplarConfig, output_format: str, emit_event):
-    attempt_id = str(uuid4())
-    token = _options.set(_ReviewOptions(cfg, output_format, attempt_id))
+@contextmanager
+def review_options(cfg: config.ExemplarConfig, output_format: str):
+    token = _options.set(_ReviewOptions(cfg, output_format))
     try:
-        try:
-            await emit_event({
-                "event_type": "review.started",
-                "event_id": str(uuid4()),
-                "review_request_id": attempt_id,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-            })
-        except Exception:
-            pass  # Event delivery cannot change the result of review.
         yield
     finally:
         _options.reset(token)
@@ -74,13 +63,7 @@ class LocalChronicle:
         await self.emit(governance.ChroniclerEvent.model_validate(event))
 
     async def emit(self, event: governance.ChroniclerEvent | circuit.ChroniclerEvent) -> None:
-        options = _options.get()
-        path = Path(options.config.chronicle_log_path)
-        if event.stage is not None:
-            event = event.model_copy(update={
-                "review_request_id": options.attempt_id,
-                "payload": {**event.payload, "report_request_id": event.review_request_id},
-            })
+        path = Path(_options.get().config.chronicle_log_path)
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             await governance.Chronicler(str(path)).emit(event)
@@ -326,7 +309,20 @@ async def format_report(assessment: reporter.LocalReviewReport) -> str:
     return reporter.format_report(assessment, fmt, assessment.created_at).content
 
 
-async def assess_diff(raw, *, parse_diff, route_stages, assess):
+async def emit_review_started(raw: str | None, emit_event) -> None:
+    try:
+        await emit_event({
+            "event_type": "review.started",
+            "event_id": str(uuid4()),
+            "review_request_id": _request_id(raw) if raw is not None else str(uuid4()),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        })
+    except Exception:
+        pass  # Event delivery cannot change the result of review.
+
+
+async def assess_diff(raw, *, emit_event, parse_diff, route_stages, assess):
+    await emit_review_started(raw, emit_event)
     if raw == "":
         raise ReviewError("Diff file is empty")
     parsed = await parse_diff(raw)
@@ -336,7 +332,8 @@ async def assess_diff(raw, *, parse_diff, route_stages, assess):
 
 async def run_local_review(raw: str, cfg: config.ExemplarConfig) -> reporter.LocalReviewReport:
     """Run the local pipeline. PACT:exemplar:cli:run_local_review"""
-    async with review_attempt(cfg, "json", chronicle.emit_event):
+    with review_options(cfg, "json"):
         return await assess_diff(
-            raw, parse_diff=parse_diff, route_stages=route_stages, assess=assess,
+            raw, emit_event=chronicle.emit_event, parse_diff=parse_diff,
+            route_stages=route_stages, assess=assess,
         )
