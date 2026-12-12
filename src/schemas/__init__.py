@@ -1,6 +1,6 @@
 """Data Models & Schemas — frozen Pydantic v2 models and enums for Exemplar."""
 
-from schemas.schemas import (
+from .schemas import (
     # Annotated type
     IsoTimestamp,
     # Validator

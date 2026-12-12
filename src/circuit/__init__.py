@@ -1,5 +1,5 @@
 """Circuit component — Baton-style stage routing with circuit breakers."""
-from circuit.circuit import (
+from .circuit import (
     # Enums
     ReviewStage,
     Severity,

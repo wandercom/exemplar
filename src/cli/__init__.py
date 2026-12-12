@@ -12,7 +12,6 @@ import asyncio
 import json
 import re
 import sys
-import types as _types
 from enum import IntEnum, Enum
 from pathlib import Path
 from typing import Optional
@@ -20,25 +19,7 @@ from typing import Optional
 from pydantic import BaseModel, ConfigDict, field_validator
 
 
-# ---------------------------------------------------------------------------
-# Dependency module imports — module-level so patch("exemplar.cli.X") works.
-# Tests mock these; production resolves them from the exemplar namespace.
-# ---------------------------------------------------------------------------
-def _import_dep(name: str):
-    try:
-        _ex = __import__("exemplar")
-        return getattr(_ex, name)
-    except (ImportError, AttributeError):
-        return _types.ModuleType(name)
-
-
-intake = _import_dep("intake")
-circuit = _import_dep("circuit")
-assessor = _import_dep("assessor")
-reporter = _import_dep("reporter")
-chronicle = _import_dep("chronicle")
-config = _import_dep("config")
-learner = _import_dep("learner")
+from exemplar import assessor, config, intake, circuit, learner, reporter
 
 
 # ---------------------------------------------------------------------------
@@ -233,13 +214,6 @@ async def handle_review(args: CliArgs) -> CliResult:
         if args.debug:
             stderr_parts.append(f"[debug] Config loaded from: {cfg_path}")
 
-        # Emit review.started (fire-and-forget)
-        try:
-            await chronicle.emit_event({"event_type": "review.started"})
-        except Exception:
-            if args.debug:
-                stderr_parts.append("[debug] Chronicler emission failed (non-fatal)")
-
         # Read diff file
         diff_path_str = args.diff_file.value if args.diff_file else None
         if not diff_path_str:
@@ -428,8 +402,8 @@ def main(argv: list | None = None) -> int:
             pass
         return CliExitCode.ERROR.value
 
-    except SystemExit:
-        return CliExitCode.ERROR.value
+    except SystemExit as exc:
+        return CliExitCode.PASS.value if exc.code == 0 else CliExitCode.ERROR.value
 
     except Exception as e:
         try:

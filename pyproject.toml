@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "exemplar-review"
+version = "0.1.0"
+description = "Local static advisory review of unified diffs"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = ["pydantic>=2", "PyYAML>=6", "aiohttp>=3.9"]
+
+[project.scripts]
+exemplar = "exemplar.cli:main"
+
+[tool.setuptools]
+package-dir = {exemplar = "src"}
+packages = [
+    "exemplar", "exemplar.assessor", "exemplar.circuit", "exemplar.cli",
+    "exemplar.config", "exemplar.governance", "exemplar.intake", "exemplar.learner",
+    "exemplar.mcp_server", "exemplar.reporter", "exemplar.reviewers", "exemplar.schemas",
+]
