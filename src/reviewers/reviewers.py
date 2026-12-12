@@ -436,9 +436,6 @@ def build_assessment(
     derivation = derive_decision(findings)
 
     is_partial = len(errors) > 0
-    confidence = derivation.min_confidence
-    if is_partial and not findings and stage in (ReviewStage.correctness, ReviewStage.architecture):
-        confidence = Confidence.low
     error_message: Optional[str] = None
     if errors:
         error_message = "; ".join(dict.fromkeys(
@@ -453,7 +450,7 @@ def build_assessment(
         reviewer_id=reviewer_id,
         decision=derivation.decision,
         findings=findings,
-        confidence=confidence,
+        confidence=derivation.min_confidence,
         is_partial=is_partial,
         error_message=error_message,
         partial_files=(
