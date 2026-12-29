@@ -268,7 +268,7 @@ def default_config() -> ExemplarConfig:
                 enabled=True,
                 stage=ReviewStage.correctness,
                 default_trust_weight=1.0,
-                allowed_file_patterns=["**/*"],
+                allowed_file_patterns=["*"],
                 denied_file_patterns=[],
                 allowed_classifications=[
                     ClassificationLabel.public,
@@ -280,7 +280,7 @@ def default_config() -> ExemplarConfig:
                 enabled=True,
                 stage=ReviewStage.style,
                 default_trust_weight=1.0,
-                allowed_file_patterns=["**/*"],
+                allowed_file_patterns=["*"],
                 denied_file_patterns=[],
                 allowed_classifications=[ClassificationLabel.public],
                 max_severity=Severity.medium,
@@ -289,7 +289,7 @@ def default_config() -> ExemplarConfig:
                 enabled=True,
                 stage=ReviewStage.architecture,
                 default_trust_weight=1.0,
-                allowed_file_patterns=["**/*"],
+                allowed_file_patterns=["*"],
                 denied_file_patterns=[],
                 allowed_classifications=[
                     ClassificationLabel.public,

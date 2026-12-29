@@ -1,6 +1,6 @@
 """Governance Primitives — inline implementations of governance stack patterns."""
 
-from governance.governance import (
+from .governance import (
     # Enums
     CredentialErrorReason,
     ReviewStage,

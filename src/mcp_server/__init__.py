@@ -1,5 +1,5 @@
 """MCP Server module for Exemplar."""
-from mcp_server.mcp_server import (
+from .mcp_server import (
     OutputFormat,
     ReviewToolInput,
     TrustToolInput,

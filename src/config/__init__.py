@@ -1,5 +1,5 @@
 """Configuration System for Exemplar code review service."""
-from config.config import (
+from .config import (
     Config,
     ConfigSource,
     ConfigError,

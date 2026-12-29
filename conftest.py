@@ -1,29 +1,34 @@
-"""Root conftest — configure import paths for tests."""
+"""Load `exemplar` from src/ exactly as the installed package does.
+
+A component that fails to import must fail the run, so nothing here catches
+ImportError. Emission tests import components by their short name
+(`governance.governance`), which resolves to the same module objects.
+"""
 import importlib
+import importlib.util
 import sys
-import types
 from pathlib import Path
 
-# Add src/ to sys.path so `config.config` works
-_src = str(Path(__file__).parent / "src")
-if _src not in sys.path:
-    sys.path.insert(0, _src)
+# These describe a `root` component that was never built, so they cannot run.
+collect_ignore_glob = ["tests/root/*"]
 
-# Make `exemplar.*` resolve to packages in src/
-_exemplar = types.ModuleType("exemplar")
-_exemplar.__path__ = []  # mark as package
-sys.modules.setdefault("exemplar", _exemplar)
-
-_PKG_NAMES = [
-    "config", "governance", "intake", "circuit",
-    "assessor", "learner", "schemas", "mcp_server", "cli", "reporter",
-    "reviewers",
+_SRC = Path(__file__).parent / "src"
+_COMPONENTS = [
+    "assessor", "circuit", "cli", "config", "governance", "intake", "learner",
+    "mcp_server", "reporter", "reviewers", "schemas",
 ]
 
-for _name in _PKG_NAMES:
-    try:
-        _pkg = importlib.import_module(_name)
-        setattr(_exemplar, _name, _pkg)
-        sys.modules.setdefault(f"exemplar.{_name}", _pkg)
-    except Exception:
-        pass
+if "exemplar" not in sys.modules:
+    _spec = importlib.util.spec_from_file_location(
+        "exemplar", _SRC / "__init__.py", submodule_search_locations=[str(_SRC)],
+    )
+    _package = importlib.util.module_from_spec(_spec)
+    sys.modules["exemplar"] = _package
+    _spec.loader.exec_module(_package)
+
+for _name in _COMPONENTS:
+    importlib.import_module(f"exemplar.{_name}")
+
+# One module object per component, whichever name a test imports it by.
+for _name in [name for name in sys.modules if name.startswith("exemplar.")]:
+    sys.modules[_name.removeprefix("exemplar.")] = sys.modules[_name]

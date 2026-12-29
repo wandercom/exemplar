@@ -1,5 +1,7 @@
 # Task: Build Exemplar
 
+> **Superseded, kept as history.** This is the brief Exemplar was first built from. It describes live integrations and an MCP tool that Exemplar does not have, and nothing here is a requirement. [README.md](README.md) says what Exemplar does today.
+
 Build a **governed code review service** — a CLI + MCP tool that accepts pull request diffs, routes them through multi-stage analysis (security, correctness, style, architecture), and produces verified review reports with full audit trails. Every stage is governed by the FOSS governance stack.
 
 This is the reference implementation for the stack. A user reading this project sees: "This is how you build software when you have Pact, Constrain, Baton, Sentinel, Ledger, Arbiter, Chronicler, Stigmergy, Apprentice, Kindex, Cartographer, Agent-Safe, Signet, and Tessera available." Each integration is real — not a demo stub, not a bolted-on example. The governance IS the product.

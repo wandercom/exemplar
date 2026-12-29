@@ -1,5 +1,5 @@
 """Diff Intake & Classification module."""
-from intake.intake import (
+from .intake import (
     ClassificationLabel,
     ChroniclerEvent,
     ChroniclerEventType,

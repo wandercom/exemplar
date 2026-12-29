@@ -1,5 +1,5 @@
 """Reviewers package — re-exports from reviewers.reviewers."""
-from reviewers.reviewers import (
+from .reviewers import (
     ReviewStage,
     Severity,
     Confidence,
