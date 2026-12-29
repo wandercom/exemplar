@@ -4,10 +4,9 @@ These tests target gaps in visible test coverage to detect implementations
 that hardcode values or take shortcuts to pass visible tests.
 """
 import asyncio
-import inspect
-import sys
-from unittest.mock import AsyncMock, MagicMock, patch, call
+from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
+from pydantic import ValidationError
 
 from exemplar.cli import (
     build_parser,
@@ -33,7 +32,7 @@ from exemplar.cli import (
 # Helper to run async functions in sync tests
 # ---------------------------------------------------------------------------
 def run_async(coro):
-    return asyncio.get_event_loop().run_until_complete(coro)
+    return asyncio.run(coro)
 
 
 # ---------------------------------------------------------------------------
@@ -375,36 +374,14 @@ class TestGoodhartHandleReview:
 # ---------------------------------------------------------------------------
 class TestGoodhartMain:
     def test_goodhart_main_trust_returns_zero(self):
-        """main() must correctly dispatch and return exit code 0 for trust subcommand."""
-        mock_result = MagicMock()
-        mock_result.exit_code = 0
-        mock_result.stdout_output = "trust scores"
-        mock_result.stderr_output = ""
-
-        with patch("exemplar.cli.handle_trust", new_callable=lambda: lambda: AsyncMock(return_value=mock_result)) as mock_handler:
-            try:
-                with patch("exemplar.cli.build_dispatch_table") as mock_dt:
-                    handlers = {
-                        "review": AsyncMock(),
-                        "trust": AsyncMock(return_value=mock_result),
-                        "history": AsyncMock(),
-                        "adopt": AsyncMock(),
-                    }
-                    mock_table = MagicMock()
-                    mock_table.handlers = handlers
-                    mock_dt.return_value = mock_table
-                    result = main(["trust"])
-            except Exception:
-                # Try without patching dispatch table
-                try:
-                    with patch("exemplar.cli.handle_trust", AsyncMock(return_value=mock_result)):
-                        with patch("exemplar.cli.config") as mc:
-                            mc.load_config = MagicMock(return_value=MagicMock())
-                            result = main(["trust"])
-                except Exception:
-                    pytest.skip("Cannot mock trust handler for main()")
-
-        assert result == 0, f"Expected 0, got {result}"
+        """main() must dispatch trust to its own handler and return its exit code."""
+        handlers = {name: AsyncMock() for name in SubcommandName}
+        handlers[SubcommandName.trust].return_value = CliResult(
+            exit_code=CliExitCode.PASS, stdout_output="trust scores")
+        with patch("exemplar.cli.build_dispatch_table") as table:
+            table.return_value.handlers = handlers
+            assert main(["trust"]) == 0
+        assert [name for name, handler in handlers.items() if handler.called] == [SubcommandName.trust]
 
     def test_goodhart_main_empty_argv_returns_error(self):
         """main() must return exit code when given empty argv (no subcommand)."""
@@ -436,293 +413,73 @@ class TestGoodhartMain:
             result = main(["trust"])
         assert result == 3
 
-    def test_goodhart_main_writes_handler_stdout_to_sys_stdout(self):
-        """main() must write the exact stdout_output from the handler to sys.stdout."""
-        unique_marker = "UNIQUE_OUTPUT_MARKER_XYZ_98765"
-        mock_result = MagicMock()
-        mock_result.exit_code = 0
-        mock_result.stdout_output = unique_marker
-        mock_result.stderr_output = ""
-
-        captured = []
-        original_write = sys.stdout.write
-
-        with patch("exemplar.cli.build_dispatch_table") as mock_dt, \
-             patch("sys.stdout") as mock_stdout:
-            mock_stdout.write = MagicMock(side_effect=lambda s: captured.append(s))
-            handlers = {}
-            for name in ["review", "trust", "history", "adopt"]:
-                handlers[name] = AsyncMock(return_value=mock_result)
-            # Also try with enum keys
-            try:
-                for name in SubcommandName:
-                    handlers[name] = AsyncMock(return_value=mock_result)
-            except Exception:
-                pass
-            mock_table = MagicMock()
-            mock_table.handlers = handlers
-            mock_table.__getitem__ = lambda self, key: handlers.get(key, handlers.get(str(key) if not isinstance(key, str) else key))
-            mock_dt.return_value = mock_table
-
-            try:
-                result = main(["trust"])
-                written = "".join(captured)
-                assert unique_marker in written, f"Expected '{unique_marker}' in stdout, got: {written}"
-            except Exception:
-                pytest.skip("Cannot verify stdout writing with current mock setup")
-
-    def test_goodhart_main_writes_handler_stderr_to_sys_stderr(self):
-        """main() must write the handler's stderr_output to sys.stderr."""
-        diag_marker = "DIAGNOSTIC_MARKER_ABC_54321"
-        mock_result = MagicMock()
-        mock_result.exit_code = 0
-        mock_result.stdout_output = "output"
-        mock_result.stderr_output = diag_marker
-
-        captured = []
-
-        with patch("exemplar.cli.build_dispatch_table") as mock_dt, \
-             patch("sys.stderr") as mock_stderr, \
-             patch("sys.stdout"):
-            mock_stderr.write = MagicMock(side_effect=lambda s: captured.append(s))
-            handlers = {}
-            for name in ["review", "trust", "history", "adopt"]:
-                handlers[name] = AsyncMock(return_value=mock_result)
-            try:
-                for name in SubcommandName:
-                    handlers[name] = AsyncMock(return_value=mock_result)
-            except Exception:
-                pass
-            mock_table = MagicMock()
-            mock_table.handlers = handlers
-            mock_dt.return_value = mock_table
-
-            try:
-                main(["trust"])
-                written = "".join(captured)
-                assert diag_marker in written, f"Expected '{diag_marker}' in stderr, got: {written}"
-            except Exception:
-                pytest.skip("Cannot verify stderr writing with current mock setup")
+    def test_goodhart_main_writes_handler_output_to_the_right_streams(self, capsys):
+        """main() must write the handler's exact stdout_output and stderr_output."""
+        handler = AsyncMock(return_value=CliResult(
+            exit_code=CliExitCode.PASS, stdout_output="OUT_MARKER_98765",
+            stderr_output="DIAGNOSTIC_MARKER_54321"))
+        with patch("exemplar.cli.build_dispatch_table") as table:
+            table.return_value.handlers = {SubcommandName.trust: handler}
+            assert main(["trust"]) == 0
+        written = capsys.readouterr()
+        assert written.out == "OUT_MARKER_98765\n"
+        assert written.err == "DIAGNOSTIC_MARKER_54321\n"
 
 
 # ---------------------------------------------------------------------------
-# handle_trust: content verification
+# trust, history and adopt handlers on their own. The operations behind them are
+# replaced here; tests/standalone/test_installed_commands.py runs the real ones.
 # ---------------------------------------------------------------------------
-class TestGoodhartHandleTrust:
-    def test_goodhart_handle_trust_stdout_has_content(self):
-        """handle_trust must produce non-empty stdout_output containing reviewer trust data."""
-        try:
-            mock_args = CliArgs(
-                subcommand=SubcommandName("trust"),
-                diff_file=FilePath(value="."),
-                config_path=FilePath(value="."),
-                output_format=OutputFormat("json"),
-                query="",
-                debug=False,
-            )
-        except Exception:
-            try:
-                mock_args = CliArgs(
-                    subcommand="trust",
-                    diff_file="",
-                    config_path="",
-                    output_format="json",
-                    query="",
-                    debug=False,
-                )
-            except Exception:
-                pytest.skip("Cannot construct CliArgs for trust")
+class TestGoodhartLocalHandlers:
+    def test_goodhart_handle_trust_prints_each_score(self):
+        """handle_trust must print every reviewer and score the assessor returns."""
+        scores = [{"reviewer": "security", "score": 0.95}, {"reviewer": "style", "score": 0.82}]
+        with patch("exemplar.cli.assessor.get_trust_scores", AsyncMock(return_value=scores)) as port:
+            result = run_async(handle_trust(CliArgs(subcommand=SubcommandName.trust)))
+        port.assert_awaited_once_with()
+        assert result.exit_code == CliExitCode.PASS, result.stderr_output
+        assert "security: 0.95" in result.stdout_output
+        assert "style: 0.82" in result.stdout_output
 
-        trust_data = [
-            {"reviewer": "security", "score": 0.95},
-            {"reviewer": "style", "score": 0.82},
-            {"reviewer": "complexity", "score": 0.77},
-        ]
+    def test_goodhart_handle_history_passes_the_query_on(self):
+        """handle_history must pass --query to the learner and print what it returns."""
+        entry = {"decision": "pass", "files": ["login.py"]}
+        with patch("exemplar.cli.learner.query_history", AsyncMock(return_value=[entry])) as port:
+            result = run_async(handle_history(
+                CliArgs(subcommand=SubcommandName.history, query="security")))
+        port.assert_awaited_once_with("security")
+        assert result.exit_code == CliExitCode.PASS, result.stderr_output
+        assert "login.py" in result.stdout_output
 
-        with patch("exemplar.cli.config") as mock_config, \
-             patch("exemplar.cli.assessor") as mock_assessor:
-            mock_config.load_config = MagicMock(return_value=MagicMock())
-            mock_assessor.get_trust_scores = MagicMock(return_value=trust_data)
-            if hasattr(mock_assessor.get_trust_scores, '__aiter__'):
-                mock_assessor.get_trust_scores = AsyncMock(return_value=trust_data)
-
-            try:
-                result = run_async(handle_trust(mock_args))
-            except Exception:
-                pytest.skip("Cannot run handle_trust with mocks")
-
-            assert result.stdout_output, "handle_trust stdout_output must be non-empty"
+    @pytest.mark.parametrize("name, handler", [
+        ("trust", handle_trust), ("history", handle_history), ("adopt", handle_adopt)])
+    def test_goodhart_config_error_returns_three(self, name, handler):
+        """Each local command must return ERROR(3) and the reason when config loading fails."""
+        with patch("exemplar.cli.config.load_config", side_effect=Exception("config load failed")):
+            result = run_async(handler(CliArgs(subcommand=SubcommandName(name))))
+        assert result.exit_code == CliExitCode.ERROR
+        assert "config load failed" in result.stderr_output
 
 
 # ---------------------------------------------------------------------------
-# handle_history: query parameter propagation
-# ---------------------------------------------------------------------------
-class TestGoodhartHandleHistory:
-    def test_goodhart_handle_history_with_query_filters(self):
-        """handle_history must pass the query parameter to the learner when --query is provided."""
-        try:
-            mock_args = CliArgs(
-                subcommand=SubcommandName("history"),
-                diff_file=FilePath(value="."),
-                config_path=FilePath(value="."),
-                output_format=OutputFormat("json"),
-                query="security",
-                debug=False,
-            )
-        except Exception:
-            try:
-                mock_args = CliArgs(
-                    subcommand="history",
-                    diff_file="",
-                    config_path="",
-                    output_format="json",
-                    query="security",
-                    debug=False,
-                )
-            except Exception:
-                pytest.skip("Cannot construct CliArgs for history")
-
-        with patch("exemplar.cli.config") as mock_config, \
-             patch("exemplar.cli.learner") as mock_learner:
-            mock_config.load_config = MagicMock(return_value=MagicMock())
-            mock_learner.query_history = MagicMock(return_value=[])
-            if hasattr(mock_learner, 'query_history'):
-                # Try both sync and async
-                pass
-
-            try:
-                result = run_async(handle_history(mock_args))
-            except Exception:
-                pytest.skip("Cannot run handle_history with mocks")
-
-            # Verify the query was passed through
-            if mock_learner.query_history.called:
-                call_args = mock_learner.query_history.call_args
-                all_args = str(call_args)
-                assert "security" in all_args, "query parameter 'security' should be passed to learner.query_history"
-
-    def test_goodhart_handle_history_config_error_returns_three(self):
-        """handle_history must return ERROR(3) when config loading fails."""
-        try:
-            mock_args = CliArgs(
-                subcommand=SubcommandName("history"),
-                diff_file=FilePath(value="."),
-                config_path=FilePath(value="/nonexistent/config.yml"),
-                output_format=OutputFormat("json"),
-                query="",
-                debug=False,
-            )
-        except Exception:
-            try:
-                mock_args = CliArgs(
-                    subcommand="history",
-                    diff_file="",
-                    config_path="/nonexistent/config.yml",
-                    output_format="json",
-                    query="",
-                    debug=False,
-                )
-            except Exception:
-                pytest.skip("Cannot construct CliArgs for history")
-
-        with patch("exemplar.cli.config") as mock_config:
-            mock_config.load_config = MagicMock(side_effect=Exception("config load failed"))
-
-            try:
-                result = run_async(handle_history(mock_args))
-            except Exception:
-                pytest.skip("Cannot run handle_history with config error mock")
-
-            exit_val = result.exit_code if isinstance(result.exit_code, int) else getattr(result.exit_code, 'value', int(result.exit_code))
-            assert exit_val == 3, f"Expected exit code 3, got {exit_val}"
-
-
-# ---------------------------------------------------------------------------
-# handle_adopt: config error
-# ---------------------------------------------------------------------------
-class TestGoodhartHandleAdopt:
-    def test_goodhart_handle_adopt_config_error_returns_three(self):
-        """handle_adopt must return ERROR(3) when config loading fails."""
-        try:
-            mock_args = CliArgs(
-                subcommand=SubcommandName("adopt"),
-                diff_file=FilePath(value="."),
-                config_path=FilePath(value="/nonexistent/config.yml"),
-                output_format=OutputFormat("json"),
-                query="",
-                debug=False,
-            )
-        except Exception:
-            try:
-                mock_args = CliArgs(
-                    subcommand="adopt",
-                    diff_file="",
-                    config_path="/nonexistent/config.yml",
-                    output_format="json",
-                    query="",
-                    debug=False,
-                )
-            except Exception:
-                pytest.skip("Cannot construct CliArgs for adopt")
-
-        with patch("exemplar.cli.config") as mock_config:
-            mock_config.load_config = MagicMock(side_effect=Exception("config load failed"))
-
-            try:
-                result = run_async(handle_adopt(mock_args))
-            except Exception:
-                pytest.skip("Cannot run handle_adopt with config error mock")
-
-            exit_val = result.exit_code if isinstance(result.exit_code, int) else getattr(result.exit_code, 'value', int(result.exit_code))
-            assert exit_val == 3, f"Expected exit code 3, got {exit_val}"
-
-
-# ---------------------------------------------------------------------------
-# CliResult immutability with different field values
+# Immutability with values other than the defaults
 # ---------------------------------------------------------------------------
 class TestGoodhartImmutability:
     def test_goodhart_cli_result_different_values_frozen(self):
         """CliResult must be frozen for any combination of fields, not just test defaults."""
-        try:
-            result = CliResult(exit_code=1, stdout_output="warn output", stderr_output="some diag")
-        except Exception:
-            try:
-                result = CliResult(exit_code=CliExitCode(1), stdout_output="warn output", stderr_output="some diag")
-            except Exception:
-                pytest.skip("Cannot construct CliResult")
-
-        with pytest.raises(Exception):
+        result = CliResult(exit_code=CliExitCode(1), stdout_output="warn output", stderr_output="some diag")
+        with pytest.raises(ValidationError):
             result.exit_code = 0
-
-        with pytest.raises(Exception):
+        with pytest.raises(ValidationError):
             result.stdout_output = "modified"
 
     def test_goodhart_cli_args_different_values_frozen(self):
         """CliArgs must be frozen for non-default field values."""
-        try:
-            args = CliArgs(
-                subcommand=SubcommandName("trust"),
-                diff_file=FilePath(value="."),
-                config_path=FilePath(value="/some/path"),
-                output_format=OutputFormat("md"),
-                query="test query",
-                debug=True,
-            )
-        except Exception:
-            try:
-                args = CliArgs(
-                    subcommand="trust",
-                    diff_file=".",
-                    config_path="/some/path",
-                    output_format="md",
-                    query="test query",
-                    debug=True,
-                )
-            except Exception:
-                pytest.skip("Cannot construct CliArgs")
-
-        with pytest.raises(Exception):
+        args = CliArgs(
+            subcommand=SubcommandName.trust, diff_file=FilePath(value="."),
+            config_path=FilePath(value="/some/path"), output_format=OutputFormat("md"),
+            query="test query", debug=True)
+        with pytest.raises(ValidationError):
             args.debug = False
-
-        with pytest.raises(Exception):
+        with pytest.raises(ValidationError):
             args.query = "changed"

@@ -1,5 +1,7 @@
 # Exemplar: Governed Code Review Service
 
+> **Superseded, kept as history.** This is the brief Exemplar was first built from. It describes live integrations and an MCP tool that Exemplar does not have, and nothing here is a requirement. [README.md](README.md) says what Exemplar does today.
+
 Build a code review service that demonstrates the full FOSS governance stack. The service accepts PR diffs, routes them through multi-stage analysis (security, correctness, style, architecture), and produces verified review reports with full audit trails.
 
 ## Core Requirements

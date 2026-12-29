@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import tomllib
+from datetime import datetime
 from pathlib import Path
 
 from .. import config
@@ -38,8 +39,8 @@ def review_history(cfg: config.ExemplarConfig, query: str | None) -> list[dict]:
     path = Path(cfg.chronicle_log_path)
     if not path.exists():
         return []
-    reviews, unreadable = [], 0
-    for line in path.read_text(encoding="utf-8").splitlines():
+    dated, unreadable = [], 0
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
         if not line.strip():
             continue
         try:
@@ -51,12 +52,14 @@ def review_history(cfg: config.ExemplarConfig, query: str | None) -> list[dict]:
                 "review_request_id": event["review_request_id"],
                 **event["payload"],
             }
-        except (json.JSONDecodeError, KeyError, TypeError):
+            reviewed_at = datetime.fromisoformat(entry["reviewed_at"]).timestamp()
+        except (ValueError, KeyError, TypeError):
             unreadable += 1
             continue
         if not query or query.lower() in json.dumps(entry, ensure_ascii=False).lower():
-            reviews.append(entry)
-    reviews.sort(key=lambda entry: entry["reviewed_at"], reverse=True)
+            dated.append((reviewed_at, entry))
+    dated.sort(key=lambda item: item[0], reverse=True)
+    reviews = [entry for _, entry in dated]
     if unreadable:
         reviews.append({"unreadable_log_lines": unreadable})
     return reviews

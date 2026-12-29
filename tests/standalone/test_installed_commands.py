@@ -62,10 +62,13 @@ class InstalledCommandTests(unittest.TestCase):
         self.review("first.py")
         with (self.work / ".exemplar/chronicle.jsonl").open("a", encoding="utf-8") as log:
             log.write("{torn write\n")
+            for timestamp in (None, "yesterday"):
+                log.write(json.dumps({"event_type": "review.complete", "timestamp": timestamp,
+                                      "review_request_id": "r", "payload": {}}) + "\n")
         result = self.run_cli("history")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("first.py", result.stdout)
-        self.assertIn('"unreadable_log_lines": 1', result.stdout)
+        self.assertIn('"unreadable_log_lines": 3', result.stdout)
 
     def test_trust_shows_the_configured_weights(self):
         (self.work / ".exemplar").mkdir()
