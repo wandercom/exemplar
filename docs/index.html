@@ -6,6 +6,7 @@
 <title>Exemplar: a local code reviewer that says what it did not check</title>
 <style>
   :root {
+    color-scheme: dark;
     --bg: #0d1117;
     --surface: #161b22;
     --border: #30363d;
@@ -39,14 +40,15 @@
   .what p + p { margin-top: 1rem; }
 
   /* Stack grid */
-  .stack-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 0.75rem; }
+  .stack-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 0.75rem; }
   .stack-item { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 0.85rem 1rem; }
   .stack-item strong { font-family: var(--mono); color: #f0f6fc; font-size: 0.9rem; }
   .stack-item span { display: block; color: var(--text-dim); font-size: 0.85rem; margin-top: 0.2rem; }
 
-  /* Architecture */
-  .arch pre { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 1.25rem; overflow-x: auto;
-    font-family: var(--mono); font-size: 0.85rem; color: var(--text); line-height: 1.7; }
+  /* Steps */
+  .steps ol { max-width: 720px; padding-left: 1.5rem; }
+  .steps li + li { margin-top: 0.5rem; }
+  .steps li::marker { font-family: var(--mono); color: var(--accent); }
 
   /* Components table */
   .comp-table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
@@ -56,7 +58,7 @@
 
   /* Code blocks */
   .get-started pre { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 1rem 1.25rem;
-    font-family: var(--mono); font-size: 0.85rem; color: var(--green); overflow-x: auto; line-height: 1.8; }
+    font-family: var(--mono); font-size: 0.85rem; color: var(--green); white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.8; }
   .get-started pre span { color: var(--text-dim); }
 
   /* Links */
@@ -107,12 +109,14 @@
     </div>
   </section>
 
-  <section class="arch">
-    <h2>Architecture</h2>
-    <pre>Diff --> Intake --> Stages in configured order --> Weighted decision --> Report
-         splits and  style, correctness and         pass, warn          findings, coverage,
-         classifies  architecture, each with        or block            limitations, checksum
-         each hunk   a time limit</pre>
+  <section class="steps">
+    <h2>How it works</h2>
+    <ol>
+      <li>Intake splits the diff and classifies each hunk.</li>
+      <li>Style, correctness and architecture checks run in the order you configure, each with a time limit.</li>
+      <li>Their findings are weighted into one decision: pass, warn or block.</li>
+      <li>The report gives the decision, findings, coverage, limitations and a checksum.</li>
+    </ol>
   </section>
 
   <section>
@@ -130,19 +134,18 @@
 
   <section class="what">
     <h2>Limits</h2>
+    <p>Correctness and architecture checks read Python only. Other languages get style checks: long lines, trailing spaces and mixed indentation.</p>
     <p>Exemplar doesn't run a security review, start a server or publish anything. The checksum on a report shows accidental changes. It is not a signature, so it doesn't show who approved the report.</p>
   </section>
 
   <section class="get-started">
     <h2>Get Started</h2>
-    <pre><span># clone</span>
+    <pre><span># install, with Python 3.12 or newer</span>
 git clone https://github.com/wandercom/exemplar.git
-cd exemplar
+python -m pip install ./exemplar
 
-<span># install</span>
-python -m pip install .
-
-<span># review a diff</span>
+<span># review your changes, from your own project</span>
+cd path/to/your/project
 git diff main &gt; my_changes.diff
 exemplar review my_changes.diff --format md</pre>
   </section>
