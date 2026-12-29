@@ -12,10 +12,8 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from pydantic import BaseModel, ConfigDict
 
-if __package__ == "cli":  # Legacy standalone component imports from src/.
-    import assessor, circuit, config, governance, intake, reporter, reviewers, schemas
-else:
-    from .. import assessor, circuit, config, governance, intake, reporter, reviewers, schemas
+from .. import assessor, circuit, config, governance, intake, reporter, reviewers, schemas
+from . import local
 
 
 # A reproducible snapshot has no wall-clock timestamp or measured durations.
@@ -300,8 +298,22 @@ async def assess(routed: RoutedReview) -> reporter.LocalReviewReport:
             data["decision"] = "warn"
         data["confidence"] = "low"
         data["summary"] = f"Incomplete review with {len(merged.findings)} finding(s)."
-    report = reporter.LocalReviewReport.model_validate(data)
-    return await reporter.seal_report(report, None, "exemplar-local", _SNAPSHOT_EPOCH)
+    report = await reporter.seal_report(
+        reporter.LocalReviewReport.model_validate(data), None, "exemplar-local", _SNAPSHOT_EPOCH,
+    )
+    # `exemplar history` reads this event. Findings and code stay out of the log.
+    await chronicle.emit_event({
+        "event_type": "review.complete",
+        "event_id": str(uuid4()),
+        "review_request_id": request.id,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "payload": {
+            "decision": report.decision.value,
+            "findings": len(report.findings),
+            "files": [row.file_path for row in rows],
+        },
+    })
+    return report
 
 
 async def format_report(assessment: reporter.LocalReviewReport) -> str:
@@ -319,6 +331,18 @@ async def emit_review_started(raw: str | None, emit_event) -> None:
         })
     except Exception:
         pass  # Event delivery cannot change the result of review.
+
+
+async def get_trust_scores() -> list[dict]:
+    return local.trust_scores(_options.get().config)
+
+
+async def query_history(query: str | None) -> list[dict]:
+    return local.review_history(_options.get().config, query)
+
+
+async def scan_linter_configs() -> list[dict]:
+    return local.linter_configs(Path.cwd())
 
 
 async def assess_diff(raw, *, emit_event, parse_diff, route_stages, assess):

@@ -15,6 +15,14 @@ exemplar review my_changes.diff --format github --config review.yaml
 
 The default format is JSON. Markdown and GitHub formats also go to standard output. Exit codes are 0 for pass, 1 for warn, 2 for block and 3 for an input, configuration or runtime error. “Block” is the assessor's local decision. The command has no publishing or merge action.
 
+Three more commands read local state and change nothing. They use the configuration found through `EXEMPLAR_CONFIG` or `.exemplar/config.yaml`.
+
+| Command | What it shows |
+| --- | --- |
+| `exemplar history [--query TEXT]` | Completed reviews in the local event log, newest first, with the decision, finding count and file paths. It also counts any log line it could not read |
+| `exemplar trust` | The weight your configuration gives each reviewer |
+| `exemplar adopt` | Linter settings in the current directory, and the Exemplar stage that covers similar ground |
+
 ## Review coverage
 
 | Changed file | Available checks on added lines |
@@ -45,7 +53,7 @@ The assessor uses the configured trust weights and score thresholds. With defaul
 
 ## Reports and seals
 
-The JSON report includes an individual SHA-256 seal over the report, including coverage and limitations. Each invocation starts its own seal with a null previous hash. Review start and circuit stage events go to the local `chronicle_log_path` (default `.exemplar/chronicle.jsonl`) on a best-effort basis. The CLI writes no seal chain, review history or trust updates. Snapshots use a fixed Unix epoch and omit measured stage durations so the same diff and configuration produce reproducible output. The epoch fields carry no wall-clock audit time.
+The JSON report includes an individual SHA-256 seal over the report, including coverage and limitations. Each invocation starts its own seal with a null previous hash. The seal is a checksum and not a signature, so it shows accidental changes and says nothing about who approved the report. Review start, stage and completion events go to the local `chronicle_log_path` (default `.exemplar/chronicle.jsonl`) on a best-effort basis. The completion event holds the decision, the finding count and the file paths, never code. The CLI writes no seal chain or trust updates. Snapshots use a fixed Unix epoch and omit measured stage durations so the same diff and configuration produce reproducible output. The epoch fields carry no wall-clock audit time.
 
 A saved JSON report can be verified with the installed package.
 
@@ -57,65 +65,28 @@ report = LocalReviewReport.model_validate_json(Path("review.json").read_bytes())
 print(verify_seal(report).valid)
 ```
 
+## Use the ideas without the tool
+
+[ECOSYSTEM.md](ECOSYSTEM.md) lists the principles this repository demonstrates, ways to meet each one with tools you already have, and when to skip it. None of them needs Exemplar or a particular architecture.
+
 ## Reference components
 
-The repository also contains the governance, learning and MCP component interfaces. Their presence describes the reference design. The runnable path documented above is `exemplar review`. See [ECOSYSTEM.md](ECOSYSTEM.md) for the wider stack.
+`governance`, `learner` and `mcp_server` are working examples of their component contracts, with tests, but no command runs `learner` or `mcp_server`. The MCP module has tool handlers and no transport, so it can't be started as a server. `contracts/root` describes a component that was never built.
 
-| # | Component | What It Does |
-|---|-----------|-------------|
-| 1 | **schemas** | Frozen Pydantic v2 models, StrEnums, field classifications |
-| 2 | **config** | YAML config with fail-fast validation |
-| 3 | **intake** | Diff parsing, hunk classification |
-| 4 | **circuit** | Baton-style stage routing, circuit breakers |
-| 5 | **reviewers** | Security, Correctness, Style, Architecture — each policy-scoped |
-| 6 | **assessor** | Trust-weighted merge of conflicting assessments |
-| 7 | **reporter** | JSON/Markdown/GitHub output with Tessera hash-chain seal |
-| 8 | **chronicle** | Structured events at every stage boundary |
-| 9 | **learner** | Shadow-mode comparison against human ground truth |
-| 10 | **governance** | Signet-Eval preflight: red lines and plan Bs before implementation |
-| 11 | **cli** | Entry point, Kindex history, Cartographer adoption scanning |
-| 12 | **mcp_server** | MCP tools: exemplar_review, exemplar_trust, exemplar_history |
+| Component | What to look at |
+| --- | --- |
+| `schemas`, `config` | Frozen models that refuse unknown fields, and configuration that fails at load time |
+| `intake` | Diff parsing, and labels on lines that hold secrets or personal data |
+| `circuit` | Stage order, parallel groups, timeouts and circuit breakers |
+| `reviewers` | Checks that each see only what their policy allows |
+| `assessor` | Merging assessments that disagree |
+| `reporter` | Reproducible output with coverage, limitations and a checksum |
+| `governance` | Event log, policy filter, credentials and checksums |
+| `learner` | Comparing automated findings with human decisions |
 
-## What You'll See
+## Contributing
 
-Each source file demonstrates a specific governance pattern.
-
-| File | Pattern | What to Look For |
-|------|---------|-----------------|
-| `schemas.py` | Pact + Ledger | Frozen models, field classifications, StrEnums |
-| `config.py` | Constrain | YAML validation, fail-fast, constraint boundaries |
-| `intake.py` | Ledger | Diff parsing, field-level classification |
-| `circuit.py` | Baton | Stage routing, circuit breaker, parallel execution |
-| `reviewers.py` | Agent-Safe + Signet | Policy-scoped analysis, credentials |
-| `assessor.py` | Arbiter | Trust-weighted merge, conflict resolution |
-| `reporter.py` | Tessera | Deterministic output, hash-chain seal |
-| `governance.py` | Signet-Eval | Preflight red lines, plan Bs, Kindex lessons |
-| `learner.py` | Apprentice + Stigmergy | Shadow comparison, pattern recording |
-| `cli.py` | Pact + Kindex + Cartographer | PACT keys, history, adoption |
-
-## The Stack
-
-| Project | What It Does |
-|---------|-------------|
-| **Constrain** | Interviews you about boundaries, produces constraint artifacts before code exists |
-| **Pact** | Contract-first decomposition, typed interfaces, visible + hidden tests |
-| **Signet-Eval** | Preflight red lines and contingency plans, established before goal pressure |
-| **Baton** | Circuit orchestration — stage routing, circuit breakers, taint analysis |
-| **Sentinel** | Production monitoring, error attribution via PACT keys, contract tightening |
-| **Ledger** | Schema registry with field-level data classification (PII, SECRET, INTERNAL, PUBLIC) |
-| **Arbiter** | Trust scoring — six-factor model, conflict resolution by weighted merge |
-| **Chronicler** | Event collection, story assembly from correlated events |
-| **Stigmergy** | Organizational pattern discovery via ART neural networks |
-| **Apprentice** | Adaptive model distillation — shadow, canary, primary, autonomous |
-| **Kindex** | Persistent knowledge graph across sessions |
-| **Cartographer** | Stack adoption scanning for existing codebases |
-| **Agent-Safe** | Authorization policy language — SPL in ~2 microseconds, Ed25519 signing |
-| **Signet** | Sovereign agent identity — encrypted vault, ZK selective disclosure |
-| **Tessera** | Self-validating documents — SHA-256 hash chain, Ed25519 signatures |
-| **BlindDB** | Client-side encryption — server stores opaque blobs |
-| **HermesP2P** | Decentralized agent messaging — ephemeral, Ed25519 signed |
-
-See [ECOSYSTEM.md](ECOSYSTEM.md) for the full guide — how they compose, integration contracts, invariants, and how to build your own.
+Read [AGENTS.md](AGENTS.md), which is written for people and coding agents alike.
 
 ## License
 

@@ -10,6 +10,9 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = ["pydantic>=2", "PyYAML>=6", "aiohttp>=3.9"]
 
+[project.optional-dependencies]
+test = ["pytest>=8", "pytest-asyncio>=0.24", "pytest-xdist>=3"]
+
 [project.scripts]
 exemplar = "exemplar.cli:main"
 
@@ -20,3 +23,7 @@ packages = [
     "exemplar.config", "exemplar.governance", "exemplar.intake", "exemplar.learner",
     "exemplar.mcp_server", "exemplar.reporter", "exemplar.reviewers", "exemplar.schemas",
 ]
+
+[tool.pytest.ini_options]
+addopts = "--import-mode=importlib"
+testpaths = ["tests"]

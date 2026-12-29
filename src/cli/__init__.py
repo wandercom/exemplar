@@ -20,12 +20,7 @@ from typing import Optional
 
 from pydantic import BaseModel, ConfigDict, field_validator
 
-
-if __package__ == "cli":  # Legacy standalone component imports from src/.
-    import learner
-else:
-    from .. import learner
-
+from .. import learner as _learner
 from . import pipeline
 from .pipeline import ReviewError, run_local_review
 
@@ -44,7 +39,12 @@ config = _ComponentAdapter(pipeline.config, load_config=pipeline.load_config)
 chronicle = pipeline.chronicle
 intake = _ComponentAdapter(pipeline.intake, parse_diff=pipeline.parse_diff)
 circuit = _ComponentAdapter(pipeline.circuit, route_stages=pipeline.route_stages)
-assessor = _ComponentAdapter(pipeline.assessor, assess=pipeline.assess)
+assessor = _ComponentAdapter(
+    pipeline.assessor, assess=pipeline.assess, get_trust_scores=pipeline.get_trust_scores,
+)
+learner = _ComponentAdapter(
+    _learner, query_history=pipeline.query_history, scan_linter_configs=pipeline.scan_linter_configs,
+)
 reporter = _ComponentAdapter(pipeline.reporter, format_report=pipeline.format_report)
 
 
@@ -274,9 +274,10 @@ async def handle_trust(args: CliArgs) -> CliResult:
     try:
         cfg_path = args.config_path.value if args.config_path else None
         cfg = config.load_config(cfg_path)
-        scores = await assessor.get_trust_scores()
+        with pipeline.review_options(cfg, args.output_format.value):
+            scores = await assessor.get_trust_scores()
 
-        lines = ["Reviewer Trust Scores", "=" * 40]
+        lines = ["Reviewer Trust Scores (set in configuration)", "=" * 40]
         for entry in scores:
             if isinstance(entry, dict):
                 lines.append(f"  {entry.get('reviewer', 'unknown')}: {entry.get('score', 0.0):.2f}")
@@ -302,7 +303,8 @@ async def handle_history(args: CliArgs) -> CliResult:
     try:
         cfg_path = args.config_path.value if args.config_path else None
         cfg = config.load_config(cfg_path)
-        results = await learner.query_history(args.query)
+        with pipeline.review_options(cfg, args.output_format.value):
+            results = await learner.query_history(args.query)
 
         if not results:
             output = "No review history found."
@@ -321,7 +323,7 @@ async def handle_history(args: CliArgs) -> CliResult:
     except Exception as e:
         return CliResult(
             exit_code=CliExitCode.ERROR, stdout_output="",
-            stderr_output=f"Failed to query review history from Kindex: {e}",
+            stderr_output=f"Failed to read the local review history: {e}",
         )
 
 
@@ -330,10 +332,11 @@ async def handle_adopt(args: CliArgs) -> CliResult:
     try:
         cfg_path = args.config_path.value if args.config_path else None
         cfg = config.load_config(cfg_path)
-        findings = await learner.scan_linter_configs()
+        with pipeline.review_options(cfg, args.output_format.value):
+            findings = await learner.scan_linter_configs()
 
         if not findings:
-            output = "No linter configurations found in current directory."
+            output = "No known linter settings found in the current directory."
         else:
             lines = ["Linter Config Scan Results", "=" * 40]
             for entry in findings:

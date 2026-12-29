@@ -314,17 +314,14 @@ class TestGoodhartHandleReview:
              patch("exemplar.cli.reporter") as mock_reporter:
             mock_config.load_config = MagicMock(return_value=MagicMock())
             mock_chronicle.emit_event = AsyncMock()
-            mock_intake.parse_diff = MagicMock(return_value=MagicMock())
-            mock_circuit.route_stages = MagicMock(return_value=MagicMock())
+            mock_intake.parse_diff = AsyncMock(return_value=MagicMock())
+            mock_circuit.route_stages = AsyncMock(return_value=MagicMock())
             mock_result = MagicMock()
             mock_result.decision = "warn"
-            mock_assessor.assess = AsyncMock(return_value=mock_result) if asyncio.iscoroutinefunction(getattr(mock_assessor, 'assess', None)) else MagicMock(return_value=mock_result)
-            mock_reporter.format_report = MagicMock(return_value="warn report")
+            mock_assessor.assess = AsyncMock(return_value=mock_result)
+            mock_reporter.format_report = AsyncMock(return_value="warn report")
 
-            try:
-                result = run_async(handle_review(mock_review_args))
-            except Exception:
-                pytest.skip("Could not run handle_review with mocks — implementation details differ")
+            result = run_async(handle_review(mock_review_args))
 
             exit_val = result.exit_code if isinstance(result.exit_code, int) else getattr(result.exit_code, 'value', int(result.exit_code))
             assert exit_val == 1, f"Expected exit code 1 (WARN), got {exit_val}"
@@ -339,17 +336,14 @@ class TestGoodhartHandleReview:
              patch("exemplar.cli.reporter") as mock_reporter:
             mock_config.load_config = MagicMock(return_value=MagicMock())
             mock_chronicle.emit_event = AsyncMock()
-            mock_intake.parse_diff = MagicMock(return_value=MagicMock())
-            mock_circuit.route_stages = MagicMock(return_value=MagicMock())
+            mock_intake.parse_diff = AsyncMock(return_value=MagicMock())
+            mock_circuit.route_stages = AsyncMock(return_value=MagicMock())
             mock_result = MagicMock()
             mock_result.decision = "block"
-            mock_assessor.assess = AsyncMock(return_value=mock_result) if asyncio.iscoroutinefunction(getattr(mock_assessor, 'assess', None)) else MagicMock(return_value=mock_result)
-            mock_reporter.format_report = MagicMock(return_value="block report")
+            mock_assessor.assess = AsyncMock(return_value=mock_result)
+            mock_reporter.format_report = AsyncMock(return_value="block report")
 
-            try:
-                result = run_async(handle_review(mock_review_args))
-            except Exception:
-                pytest.skip("Could not run handle_review with mocks — implementation details differ")
+            result = run_async(handle_review(mock_review_args))
 
             exit_val = result.exit_code if isinstance(result.exit_code, int) else getattr(result.exit_code, 'value', int(result.exit_code))
             assert exit_val == 2, f"Expected exit code 2 (BLOCK), got {exit_val}"
@@ -364,17 +358,14 @@ class TestGoodhartHandleReview:
              patch("exemplar.cli.reporter") as mock_reporter:
             mock_config.load_config = MagicMock(return_value=MagicMock())
             mock_chronicle.emit_event = AsyncMock()
-            mock_intake.parse_diff = MagicMock(return_value=MagicMock())
-            mock_circuit.route_stages = MagicMock(return_value=MagicMock())
+            mock_intake.parse_diff = AsyncMock(return_value=MagicMock())
+            mock_circuit.route_stages = AsyncMock(return_value=MagicMock())
             mock_result = MagicMock()
             mock_result.decision = "pass"
-            mock_assessor.assess = AsyncMock(return_value=mock_result) if asyncio.iscoroutinefunction(getattr(mock_assessor, 'assess', None)) else MagicMock(return_value=mock_result)
-            mock_reporter.format_report = MagicMock(return_value="formatted report output")
+            mock_assessor.assess = AsyncMock(return_value=mock_result)
+            mock_reporter.format_report = AsyncMock(return_value="formatted report output")
 
-            try:
-                result = run_async(handle_review(mock_review_args))
-            except Exception:
-                pytest.skip("Could not run handle_review with mocks")
+            result = run_async(handle_review(mock_review_args))
 
             assert result.stdout_output, "stdout_output must be non-empty on success"
 
